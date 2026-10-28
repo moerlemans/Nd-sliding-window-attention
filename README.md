@@ -25,31 +25,43 @@ attend to everything, so information can still cross the whole grid in one layer
 
 ## Install
 
-Requirements:
-- An NVIDIA GPU. Ampere or newer (sm_80+: A100, A6000, RTX 30/40, H100) is recommended.
-  Volta/Turing (sm_70/75) work too, with tensor cores only in fp16 and a slower variant.
-- PyTorch with CUDA.
-- A CUDA toolkit (`nvcc`) of the same major version as your PyTorch build.
+Requirements: Linux x86_64, an NVIDIA GPU (Turing/sm_75 or newer; Ampere/sm_80+ such as
+A100, A6000, RTX 30/40/50, H100 is recommended), Python >= 3.10 and PyTorch with CUDA.
 
-Prebuilt wheels are planned. For now the kernel compiles at install time:
+### Prebuilt wheel (no compiling)
+
+```bash
+pip install nd-sliding-window-attention --no-build-isolation
+```
+
+This picks the prebuilt wheel for your installed torch and CUDA from the
+[GitHub releases](https://github.com/moerlemans/Nd-sliding-window-attention/releases) and
+installs it in seconds. Wheels exist for torch 2.12, 2.13 and 2.14 with CUDA 12.6
+(sm_75-sm_90) or 13.0 (sm_75-sm_120), any Python >= 3.10. `--no-build-isolation` is what
+lets pip see your torch; without it pip would pick a wheel for a freshly downloaded torch.
+You can also download the matching wheel from the release page and `pip install` the file.
+
+For other torch/CUDA combinations it falls back to compiling, below.
+
+### From source
+
+Needs a CUDA toolkit (`nvcc`) of the same major version as your PyTorch build, and for
+torch >= 2.10 a C++20 compiler (gcc >= 11).
 
 ```bash
 pip install torch ninja      # skip torch if you already have a CUDA build of it
-git clone <repository-url> sliding_window_attention
-cd sliding_window_attention
-pip install . --no-build-isolation
+git clone https://github.com/moerlemans/Nd-sliding-window-attention
+cd Nd-sliding-window-attention
+SWA_FORCE_BUILD=1 pip install . --no-build-isolation
 ```
 
-`--no-build-isolation` makes the extension compile against the torch you already have.
-Without it, pip builds against a fresh torch download, which may not match yours. It also
-means pip won't install the build tools for you, hence `ninja` above; without it the
-build is much slower.
+`--no-build-isolation` compiles against the torch you already have; it also means pip
+won't install the build tools for you, hence `ninja` (without it the build is much slower).
 
 The build targets only the GPU in your machine. It is a large kernel: expect 10-20
-minutes, and more on a laptop. `MAX_JOBS=<n>` caps the parallel compile jobs if you run
-low on RAM. To build for other GPUs, set the architecture list first, e.g.
-`TORCH_CUDA_ARCH_LIST="7.5;8.0;8.6;8.9;9.0" pip install . --no-build-isolation`. Each
-extra architecture adds to the build time.
+minutes, and more on a laptop. Parallel compile jobs default to one per 4 GB of RAM;
+`MAX_JOBS=<n>` overrides that. To build for other GPUs, set the architecture list first,
+e.g. `TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0"`. Each extra architecture adds build time.
 
 Check the install:
 
@@ -116,6 +128,9 @@ The same call works for every rank:
 | 3D volume | `(D, H, W)` | `(2r+1)³` |
 | N-D, up to 8 | `(n1, ..., nN)` | `(2r+1)^N` |
 
+Both the layer and the function work under `torch.compile` (also with `fullgraph=True`):
+the kernel is registered as a PyTorch custom op (`torch.ops.sliding_window_attention`).
+
 ## How the attention is defined
 
 - **Grid tokens** attend to every grid cell within `radius` along *each* axis (a box
@@ -169,16 +184,36 @@ against dense attention in float64. It then times a forward + backward step agai
 Sizes that run out of memory show as `OOM` in the table. The default dtype is bf16;
 `--dtype fp16` is the better choice on pre-Ampere GPUs.
 
-<!-- TODO: A6000 --full results table goes here -->
+Results on an NVIDIA RTX A6000 (`--full`, bf16, 8 heads, head_dim 32, 4 registers; forward + backward, median ms):
+
+| rank | grid | tokens | window | ours (ms) | dense SDPA (ms) | FlexAttention (ms) | vs dense | vs Flex |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1D | 4096 | 4,096 | 129 | TBD | TBD | TBD | TBD | TBD |
+| 1D | 16384 | 16,384 | 129 | TBD | TBD | TBD | TBD | TBD |
+| 1D | 65536 | 65,536 | 129 | TBD | TBD | TBD | TBD | TBD |
+| 1D | 262144 | 262,144 | 129 | TBD | TBD | TBD | TBD | TBD |
+| 2D | 64×64 | 4,096 | 225 | TBD | TBD | TBD | TBD | TBD |
+| 2D | 128×128 | 16,384 | 225 | TBD | TBD | TBD | TBD | TBD |
+| 2D | 256×256 | 65,536 | 225 | TBD | TBD | TBD | TBD | TBD |
+| 2D | 512×512 | 262,144 | 225 | TBD | TBD | TBD | TBD | TBD |
+| 3D | 16×16×16 | 4,096 | 125 | TBD | TBD | TBD | TBD | TBD |
+| 3D | 32×32×32 | 32,768 | 125 | TBD | TBD | TBD | TBD | TBD |
+| 3D | 48×48×48 | 110,592 | 125 | TBD | TBD | TBD | TBD | TBD |
+| 3D | 64×64×64 | 262,144 | 125 | TBD | TBD | TBD | TBD | TBD |
+| 4D | 8×8×8×8 | 4,096 | 81 | TBD | TBD | TBD | TBD | TBD |
+| 4D | 12×12×12×12 | 20,736 | 81 | TBD | TBD | TBD | TBD | TBD |
+| 4D | 16×16×16×16 | 65,536 | 81 | TBD | TBD | TBD | TBD | TBD |
+| 4D | 20×20×20×20 | 160,000 | 81 | TBD | TBD | TBD | TBD | TBD |
+| 6D | 4×4×4×4×4×8 | 8,192 | 729 | TBD | TBD | TBD | TBD | TBD |
+| 6D | 5×5×5×5×5×8 | 25,000 | 729 | TBD | TBD | TBD | TBD | TBD |
+| 6D | 6×6×6×6×6×8 | 62,208 | 729 | TBD | TBD | TBD | TBD | TBD |
+| 6D | 7×7×7×7×7×8 | 134,456 | 729 | TBD | TBD | TBD | TBD | TBD |
 
 ## Limitations
 
-- **Small inputs.** Below roughly a few thousand tokens, dense attention is often just as
-  fast or faster. The win grows with the token count.
-- **One radius for all axes.** There are no per-axis radii, dilation or causal windows.
-- **Not periodic.** Windows don't wrap around the edges.
-- **CUDA only.** There is no CPU or ROCm kernel. `reference.py` runs anywhere, but it is
-  dense.
+For small inputs, below roughly a few thousand tokens, dense attention is just as fast or
+faster, so this kernel doesn't make much sense there. The advantage grows with the token
+count.
 
 ## Tests
 

@@ -1,15 +1,9 @@
 """Reference (non-CUDA) implementations of sliding-window-attention-with-registers.
 
-Two distinct uses:
-- `build_nd_window_mask`: a vectorized, mask-based reference used by the
-  correctness tests (compares the CUDA kernel's output against this). N-D
-  generalization of the per-dimension `create_1d_mask`/`create_2d_mask`/
-  `create_3d_mask` helpers that used to be duplicated across test files.
-- `naive_nd_sliding_window_attention_reference`: a deliberately naive,
-  nested-loop, CPU-only reference, useful as a "what would this cost without
-  a custom CUDA kernel" baseline. Mirrors the CUDA kernel's own per-query
-  neighbor enumeration (kernel.cu's linear_to_coords/coords_to_linear +
-  window-range logic) rather than building a full (N, N) score matrix.
+- `build_nd_window_mask`: a vectorized dense mask, used by the correctness tests.
+- `naive_nd_sliding_window_attention_reference`: a deliberately naive, nested-loop,
+  CPU-only reference that mirrors the CUDA kernel's per-query neighbor enumeration
+  instead of building a full (N, N) score matrix.
 """
 
 import itertools
@@ -19,7 +13,7 @@ import torch
 
 
 def _unravel(idx, spatial_dims):
-    """Row-major unravel of a flat spatial index, matching kernel.cu's linear_to_coords."""
+    """Row-major unravel of a flat spatial index, matching kernel_impl.cuh's linear_to_coords."""
     num_dims = len(spatial_dims)
     coords = [0] * num_dims
     rem = idx
@@ -30,7 +24,7 @@ def _unravel(idx, spatial_dims):
 
 
 def build_nd_window_mask(spatial_dims, radius, num_registers, device):
-    """N-D generalization of create_1d_mask / create_2d_mask / create_3d_mask.
+    """Dense (total_len, total_len) mask of forbidden (query, key) pairs.
 
     A query at spatial coords (i_1, ..., i_d) may attend to a key at
     (j_1, ..., j_d) iff abs(i_k - j_k) <= radius for every axis k (a box
@@ -48,9 +42,8 @@ def build_nd_window_mask(spatial_dims, radius, num_registers, device):
 
     Returns:
         BoolTensor of shape (total_len, total_len) where True means "this
-        (query, key) pair is forbidden" - i.e. usable directly as
-        `scores.masked_fill(mask, float("-inf"))`, matching the polarity of
-        the mask helpers this replaces.
+        (query, key) pair is forbidden", usable directly as
+        `scores.masked_fill(mask, float("-inf"))`.
     """
     spatial_dims = tuple(spatial_dims)
     num_dims = len(spatial_dims)
@@ -79,7 +72,7 @@ def build_nd_window_mask(spatial_dims, radius, num_registers, device):
 
 def _spatial_neighbor_key_indices(query_seq_idx, spatial_dims, window_size, num_registers):
     """Yields global key indices (offset by num_registers) of a query's in-window
-    spatial neighbors, mirroring kernel.cu's per-axis clamped-range enumeration."""
+    spatial neighbors, mirroring kernel_impl.cuh's per-axis clamped-range enumeration."""
     coords = _unravel(query_seq_idx, spatial_dims)
     ranges = []
     for d in range(len(spatial_dims)):
@@ -97,18 +90,13 @@ def _spatial_neighbor_key_indices(query_seq_idx, spatial_dims, window_size, num_
 def naive_nd_sliding_window_attention_reference(
     q, k, v, window_size, num_registers, spatial_dims, max_seconds=None
 ):
-    """Naive, nested-loop, CPU-only reference implementation of sliding-window
-    attention with registers - what this algorithm costs without a custom
-    CUDA kernel.
+    """Naive, nested-loop, CPU-only reference of sliding-window attention with registers.
 
     For each (batch, head, query), builds the query's exact neighbor set
-    (all keys if it's a register query; else all registers plus in-window
-    spatial neighbors) and scores only against that set - no full (N, N)
-    score matrix is ever built, matching the CUDA kernel's own neighbor
-    enumeration. "Naive" here means no batching across queries or neighbors
-    (a Python-level loop over each (query, neighbor) pair) - not "no
-    vectorization at all": each pair's score still uses one vectorized
-    head_dim reduction rather than a further scalar loop.
+    (all keys for a register query; else all registers plus in-window
+    spatial neighbors) and scores only against that set; no (N, N) score
+    matrix is built. One Python-level loop iteration per (query, neighbor)
+    pair, each with a vectorized head_dim reduction.
 
     Args:
         q, k, v: (batch, heads, total_len, head_dim) CPU tensors.
@@ -116,13 +104,9 @@ def naive_nd_sliding_window_attention_reference(
         num_registers: int, number of leading register tokens.
         spatial_dims: tuple of ints; prod(spatial_dims) + num_registers must
             equal total_len.
-        max_seconds: optional wall-clock safety cap. If set, elapsed time is
+        max_seconds: optional wall-clock cap. If set, elapsed time is
             checked every ~5000 query iterations and a TimeoutError is raised
-            if exceeded - a defensive fallback for callers (e.g. the
-            dimension-scaling benchmark) that also do their own upfront
-            pair-count estimate but want protection against that estimate
-            being wrong for a config they didn't anticipate. None (default)
-            means no cap, for plain correctness-test use.
+            if exceeded. None (default) means no cap.
 
     Returns:
         Tensor of the same shape as q.
@@ -180,10 +164,8 @@ def naive_nd_sliding_window_attention_reference(
 
 
 def estimate_naive_pair_count(spatial_dims, window_size, num_registers, batch, heads):
-    """Analytically estimates the total (query, neighbor) pair count that
-    naive_nd_sliding_window_attention_reference would iterate over, without
-    running it - pure integer arithmetic, instant even for large configs.
-    Used by the benchmark to skip configs that would take too long."""
+    """Total (query, neighbor) pair count naive_nd_sliding_window_attention_reference
+    would iterate over, computed analytically (instant even for large configs)."""
     spatial_dims = tuple(spatial_dims)
     seq_len = 1
     for d in spatial_dims:

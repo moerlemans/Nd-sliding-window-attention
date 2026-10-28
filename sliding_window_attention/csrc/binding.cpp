@@ -1,31 +1,27 @@
+// Registers the kernels as PyTorch custom operators (TORCH_LIBRARY) instead of a
+// pybind11 module. Two consequences:
+//   - the extension uses only the Python limited API (abi3), so one wheel serves
+//     every CPython >= 3.10 for a given torch/CUDA build;
+//   - the ops are visible to the dispatcher, so torch.compile can trace them (the
+//     fake/meta implementations and autograd are registered in attention.py).
+// The ops live under torch.ops.sliding_window_attention.*; Python never calls into
+// this module directly - importing it only runs the registrations below.
+//
+// This is the setuptools build. The HF kernel-builder build registers the same ops
+// (register_ops.h) from torch-ext/torch_binding.cpp under its own namespace.
+#include <Python.h>
 
-#include <torch/extension.h>
-#include "kernel.h"
+#include "register_ops.h"
 
-#define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
-
-std::vector<torch::Tensor> sliding_window_attention_forward(
-    torch::Tensor q, torch::Tensor k, torch::Tensor v,
-    int heads, int window_size, int num_registers, std::vector<int> spatial_dims) {
-    CHECK_CONTIGUOUS(q); CHECK_CONTIGUOUS(k); CHECK_CONTIGUOUS(v);
-    return sliding_window_attention_forward_cuda(q, k, v, heads, window_size, num_registers, spatial_dims);
+TORCH_LIBRARY(sliding_window_attention, m) {
+    swa_binding::register_ops(m);
 }
 
-std::vector<torch::Tensor> sliding_window_attention_backward(
-    torch::Tensor grad_output, torch::Tensor q, torch::Tensor k, torch::Tensor v,
-    torch::Tensor output, torch::Tensor L,
-    int heads, int window_size, int num_registers, std::vector<int> spatial_dims) {
-    CHECK_CONTIGUOUS(grad_output); CHECK_CONTIGUOUS(q); CHECK_CONTIGUOUS(k); CHECK_CONTIGUOUS(v);
-    CHECK_CONTIGUOUS(output); CHECK_CONTIGUOUS(L);
-    return sliding_window_attention_backward_cuda(
-        grad_output, q, k, v, output, L,
-        heads, window_size, num_registers, spatial_dims
-    );
+// A minimal module init so `import sliding_window_attention._C` loads the library
+// (and runs the registrations above) through the normal import machinery.
+extern "C" {
+PyObject* PyInit__C(void) {
+    static struct PyModuleDef module_def = {PyModuleDef_HEAD_INIT, "_C", nullptr, -1, nullptr};
+    return PyModule_Create(&module_def);
 }
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("forward", &sliding_window_attention_forward, "Sliding Window Attention forward pass (CUDA)");
-    m.def("backward", &sliding_window_attention_backward, "Sliding Window Attention backward pass (CUDA)");
-    m.def("mma_probe_matmul", &swa_mma_probe_matmul_cuda,
-          "Layout probe: one warp mma.m16n8k16 through the real ldmatrix addressing");
 }

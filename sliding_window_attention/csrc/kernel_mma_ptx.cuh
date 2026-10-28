@@ -1,75 +1,40 @@
-// ============================================================================
-// Raw mma.m16n8k16 / ldmatrix primitives.
+// Raw mma.m16n8k16 / ldmatrix / cp.async primitives.
 //
-// WHY THIS EXISTS, given kernel_mma.cuh already had a working WMMA kernel.
+// Unlike nvcuda::wmma, the raw instruction has a fragment layout fixed by the PTX
+// ISA, so the row each accumulator register belongs to is known at compile time
+// and the online softmax can stay in registers (as in FlashAttention-2).
 //
-// nvcuda::wmma hides the fragment layouts, and that is exactly the wrong
-// trade for an online-softmax attention kernel. Because the accumulator's
-// element->row mapping is opaque under wmma, the score matrix, the probability
-// matrix and the output accumulator all had to be round-tripped through shared
-// memory once per key chunk so that a per-ROW softmax rescale could be written
-// as plain code. Measured on an A6000, that scaffolding was ~98%
-// of the issued instructions: ~16 HMMA out of ~690 warp issues per 16x16 chunk.
-//
-// With the raw instruction the layout is SPECIFIED by the PTX ISA, so the row a
-// register belongs to is known at compile time and the whole softmax collapses
-// into registers plus two shuffles. That is what FlashAttention-2 does; its
-// Allreduce<4> (utils.h) is precisely the quad reduction below.
-//
-// ---------------------------------------------------------------------------
-// FRAGMENT LAYOUTS (PTX ISA, mma.m16n8k16, .f16/.bf16 inputs, .f32 accumulator)
-//
-//   groupID = laneid >> 2          (0..7)
-//   tig     = laneid & 3           (thread-in-group, 0..3)
+// Fragment layouts (mma.m16n8k16, .f16/.bf16 inputs, .f32 accumulator),
+// groupID = lane >> 2 (0..7), tig = lane & 3 (0..3):
 //
 // A, 16x16, row-major, 4 x b32 per lane (8 halves a0..a7):
 //   a0,a1 -> row = groupID,     col = 2*tig
 //   a2,a3 -> row = groupID + 8, col = 2*tig
 //   a4,a5 -> row = groupID,     col = 2*tig + 8
 //   a6,a7 -> row = groupID + 8, col = 2*tig + 8
-//
 // B, 16x8, col-major, 2 x b32 per lane (4 halves b0..b3):
 //   b0,b1 -> row(k) = 2*tig,     col(n) = groupID
 //   b2,b3 -> row(k) = 2*tig + 8, col(n) = groupID
-//
 // C/D, 16x8, 4 x f32 per lane (c0..c3):
 //   c0,c1 -> row = groupID,     col = 2*tig
 //   c2,c3 -> row = groupID + 8, col = 2*tig
 //
-// TWO CONSEQUENCES THE WHOLE RESTRUCTURE RESTS ON:
-//
-//   1. Every lane's four accumulator registers cover exactly TWO rows
-//      (groupID and groupID+8), two columns each. So the online-softmax state
-//      is 2 floats per lane, in registers - not 16 floats in shared.
-//
-//   2. The four lanes of a quad (same groupID, tig = 0..3) between them hold
-//      all 8 columns of a row. So a row-wise max or sum is a reduction over 4
-//      lanes: __shfl_xor_sync at offset 2 then 1. No memory traffic at all.
-//
-//   3. (falls out) Two adjacent C tiles, columns 0-7 and 8-15, have exactly the
-//      register->(row,col) mapping of one A fragment. So converting scores to
-//      the next GEMM's A operand is a register pack, never a shared round-trip.
-//      FA2 spells this convert_layout_acc_Aregs.
-//
-// The layout above was cross-checked against the PTX ISA fragment tables, the
-// CUTLASS warp-level MMA docs, and FA2's own Allreduce<4>/convert_layout_acc_*;
-// swa_mma_probe_layout() below lets a test assert it on the actual device rather
-// than trusting any of them.
-// ============================================================================
+// Consequences:
+//   1. Each lane's accumulators cover two rows (groupID, groupID+8): the softmax
+//      state is 2 floats per lane.
+//   2. A quad (same groupID) holds all 8 columns of a row, so a row max/sum is a
+//      4-lane __shfl_xor_sync reduction.
+//   3. Two adjacent C tiles (cols 0-7, 8-15) have exactly the layout of one A
+//      fragment, so scores become the next GEMM's A operand by a register pack.
+// swa_mma_probe_layout() (kernel_mma.cuh) asserts these layouts on-device.
 
 #pragma once
 
 #include <cstdint>
 
-// SWA_ARCH is defined HERE, in the lowest-level header, and guarded - not left
-// to whoever includes this.
-//
-// It was originally defined only in kernel_mma.cuh, below this #include. An
-// undefined identifier in #if evaluates to 0 SILENTLY, so every
-// `SWA_ARCH >= 750` below was false, every primitive compiled to its fallback
-// stub, and the kernel produced all zeros while still compiling clean and
-// reporting plausible register usage. Nothing warned. Hence the guard and the
-// #error: this must never again depend on include order.
+// SWA_ARCH is defined here, in the lowest-level header. It must not depend on
+// include order: an undefined SWA_ARCH in #if silently evaluates to 0, which
+// compiles every primitive below to its zeroing fallback stub.
 #if !defined(SWA_ARCH)
 #  if defined(__CUDA_ARCH__)
 #    define SWA_ARCH __CUDA_ARCH__
@@ -78,28 +43,15 @@
 #  endif
 #endif
 
-// ARCH REQUIREMENTS - measured against ptxas, not assumed.
-//
-// `mma.m16n8k16` is **sm_80 or higher, for fp16 as well as bf16**. Turing
-// (sm_75) has tensor cores and ldmatrix, but only the smaller fp16 shapes
-// (m8n8k4, m16n8k8); asking it for m16n8k16 fails at assembly time with
-//   "Feature '.m16n8k16' requires .target sm_80 or higher".
-//
-// Consequence worth stating plainly: an sm_75 GPU cannot compile OR run
-// this kernel, so it cannot be correctness-tested locally at all. Its tests
-// have to run on the A6000 (sm_86). Supporting Turing would mean a second
-// fragment layout for m16n8k8 - deliberately not done.
+// mma.m16n8k16 needs sm_80+ for fp16 as well as bf16; sm_75 only has the smaller
+// m8n8k4/m16n8k8 shapes. ldmatrix is sm_75+.
 #define SWA_PTX_LDMATRIX_OK (SWA_ARCH >= 750)
 #define SWA_PTX_MMA_F16_OK  (SWA_ARCH >= 800)
 #define SWA_PTX_MMA_BF16_OK (SWA_ARCH >= 800)
 
-// ---------------------------------------------------------------------------
-// ldmatrix. Each of lanes [0, 8*n) supplies the address of one ROW of one 8x8
-// b16 matrix; the instruction returns it already permuted into mma fragment
-// order. `.trans` returns the transpose, which is how a row-major [key][dim]
-// tile is fed to a GEMM that wants it column-major - the operation that would
-// otherwise need a separate transposed copy in shared memory.
-// ---------------------------------------------------------------------------
+// ldmatrix: each of lanes [0, 8*n) supplies the address of one row of one 8x8
+// b16 matrix; the result is already in mma fragment order. `.trans` returns the
+// transpose, feeding a row-major [key][dim] tile to a GEMM that wants it col-major.
 __device__ __forceinline__ uint32_t swa_smem_addr(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
@@ -134,13 +86,9 @@ __device__ __forceinline__ void swa_ldmatrix_x2_trans(uint32_t (&r)[2], const vo
 #endif
 }
 
-// ---------------------------------------------------------------------------
-// mma.m16n8k16. D = A(16x16) * B(16x8) + C, fp32 accumulate.
-//
-// Overloaded on the c10 scalar type rather than on the storage type, so a call
-// site never has to spell the .f16/.bf16 suffix. Both bodies compile away below
-// their minimum arch (the host dispatcher never launches them there).
-// ---------------------------------------------------------------------------
+// mma.m16n8k16: D = A(16x16) * B(16x8) + C, fp32 accumulate. Overloaded on the
+// c10 scalar type so call sites never spell .f16/.bf16. Both bodies compile away
+// below their minimum arch (the host dispatcher never launches them there).
 __device__ __forceinline__ void swa_mma_m16n8k16(
     float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2],
     const float (&c)[4], c10::Half*) {
@@ -173,36 +121,14 @@ __device__ __forceinline__ void swa_mma_m16n8k16(
 #endif
 }
 
-// ---------------------------------------------------------------------------
-// cp.async: global -> shared WITHOUT a register round trip, and asynchronously,
-// so the next key chunk's load overlaps this chunk's mma work.
+// cp.async: global -> shared without a register round trip, asynchronously, so the
+// next key chunk's load overlaps this chunk's mma work (with double buffering).
 //
-// The synchronous staging path is LDG -> register -> STS, which puts the global
-// latency squarely on the critical path: every chunk is
-//     LDG | STS | barrier | ldmatrix | mma
-// with nothing to hide the first step behind. FA2 avoids that with exactly this
-// instruction (SM80_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>, kernel_traits.h) plus
-// double buffering, and it is the last structural difference in the staging path.
+// Predicated via src-size, not a branch: `src_size = pred ? 16 : 0` zero-fills the
+// destination without reading out-of-range global memory.
 //
-// PREDICATION VIA SRC-SIZE, not a branch. cp.async takes a source size that may
-// be smaller than the destination size; the remainder is zero-filled. So
-// `src_size = pred ? 16 : 0` gives a zero-filled destination without reading
-// out-of-range global memory and without diverging - which is what the padding
-// rows of a short key chunk need. CUTLASS predicates its copies the same way.
-//
-// .ca (cache-all) rather than FA2's .cg, and the reason is a real difference
-// between the two kernels rather than a preference.
-//
-// FA2 chooses .cg with the comment that "threadblocks won't read from the same
-// address", so keeping the line in L1 buys nothing. That is true for dense
-// attention, where each block owns a disjoint slice of K/V. It is FALSE here:
-// the whole point of a sliding window is that ADJACENT QUERY TILES SHARE KEYS.
-// At radius r, a key is in the union box of ~(2r+1) neighbouring tiles, so the
-// L1 hit rate on K/V is high and bypassing L1 throws away reuse that FA2 does
-// not have in the first place.
-//
-// Measured: with .cg the double-buffered forward ran 11-28% SLOWER than the
-// synchronous single-buffered version at every size.
+// .ca (cache in L1), not FlashAttention's .cg: adjacent query tiles of a sliding
+// window share keys, so K/V lines are reused from L1. .cg was measurably slower.
 #define SWA_PTX_CP_ASYNC_OK (SWA_ARCH >= 800)
 
 __device__ __forceinline__ void swa_cp_async_16(void* smem, const void* gmem, bool pred) {
@@ -212,8 +138,7 @@ __device__ __forceinline__ void swa_cp_async_16(void* smem, const void* gmem, bo
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
                  :: "r"(s), "l"(gmem), "r"(src_size));
 #else
-    // Synchronous fallback so a caller does not need two code paths. Still
-    // zero-fills on !pred, so the semantics match exactly.
+    // Synchronous fallback with the same zero-fill semantics.
     uint4 v = make_uint4(0u, 0u, 0u, 0u);
     if (pred) v = *reinterpret_cast<const uint4*>(gmem);
     *reinterpret_cast<uint4*>(smem) = v;
@@ -236,14 +161,8 @@ __device__ __forceinline__ void swa_cp_async_wait() {
 #endif
 }
 
-// ---------------------------------------------------------------------------
-// Row reductions over the accumulator.
-//
-// A row of a C tile is spread across the 4 lanes of a quad, so a row-wise max
-// or sum is __shfl_xor_sync at offsets 2 and 1 - nothing else. This is the
-// single mechanism that lets the online softmax live in registers, and it is
-// FA2's Allreduce<4>.
-// ---------------------------------------------------------------------------
+// Row reductions over the accumulator: a row of a C tile is spread across the 4
+// lanes of a quad, so a row max/sum is __shfl_xor_sync at offsets 2 and 1.
 __device__ __forceinline__ float swa_quad_max(float x) {
     x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 2));
     x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 1));
@@ -256,9 +175,8 @@ __device__ __forceinline__ float swa_quad_sum(float x) {
     return x;
 }
 
-// Which (row, col) of a 16x8 C tile does accumulator register `i` hold?
-// Spelled as functions so the kernel reads like the ISA table above and the
-// probe below can check the same expressions the kernel uses.
+// Which (row, col) of a 16x8 C tile accumulator register `i` holds; shared by the
+// kernels and the layout probe.
 __device__ __forceinline__ int swa_c_row(int lane, int i) { return (lane >> 2) + ((i < 2) ? 0 : 8); }
 __device__ __forceinline__ int swa_c_col(int lane, int i) { return ((lane & 3) << 1) + (i & 1); }
 
@@ -276,9 +194,7 @@ __device__ __forceinline__ uint32_t swa_pack2(float x, float y, c10::BFloat16*) 
 #endif
 }
 
-// Two adjacent C tiles (cols 0-7 and 8-15) ARE one A fragment - see consequence
-// (3) at the top. Register pack only; this is the shared-memory round trip that
-// the WMMA version could not avoid.
+// Two adjacent C tiles (cols 0-7 and 8-15) are one A fragment (consequence 3 above).
 template <typename scalar_t>
 __device__ __forceinline__ void swa_acc_to_a_frag(
     uint32_t (&a)[4], const float (&lo)[4], const float (&hi)[4]) {
@@ -288,7 +204,5 @@ __device__ __forceinline__ void swa_acc_to_a_frag(
     a[3] = swa_pack2(hi[2], hi[3], (scalar_t*)nullptr);   // row g+8, col 2t+8, +9
 }
 
-// The layout PROBE kernel lives in kernel_mma.cuh, not here: it needs
-// swa_mma_reg_ok / swa_mma_type, which are defined there. Keeping it here and
-// reaching forward would be the same include-order trap the SWA_ARCH guard
-// above exists to prevent -- and it bit once already.
+// The layout probe kernel lives in kernel_mma.cuh: it needs swa_mma_reg_ok /
+// swa_mma_type, defined there.

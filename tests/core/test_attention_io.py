@@ -1,7 +1,7 @@
 import torch
 import pytest
 
-# The module to be tested (will be created later)
+# The module under test
 from sliding_window_attention.attention import SlidingWindowAttentionWithRegisters
 
 

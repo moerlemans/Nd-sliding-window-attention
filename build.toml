@@ -1,0 +1,47 @@
+# HF kernel-builder build (Kernel Hub). The setuptools build (setup.py) is separate;
+# both compile the same csrc/ sources.
+#
+# The Nix build sandbox only sees the files listed here (plus build.toml, torch-ext/**.py
+# and tests/**.py), so every header must be listed too - tests/core/test_torch_ext_sync.py
+# checks that csrc/ and this file agree.
+
+[general]
+name = "sliding-window-attention"   # Python package torch-ext/sliding_window_attention
+version = 1                         # Hub branch v1; bump on any API/dtype/arch addition
+edition = 6
+license = "MIT"
+backends = ["cuda"]
+
+[general.hub]
+repo-id = "marekkkk/sliding-window-attention"
+
+[torch]
+src = [
+  "torch-ext/torch_binding.cpp",
+  "sliding_window_attention/csrc/register_ops.h",
+]
+include = ["sliding_window_attention/csrc"]
+
+[kernel.sliding_window_attention]
+language = "cpp-cuda"
+depends = ["torch"]
+src = [
+  "sliding_window_attention/csrc/kernel.h",
+  "sliding_window_attention/csrc/kernel_impl.cuh",
+  "sliding_window_attention/csrc/kernel_mma.cuh",
+  "sliding_window_attention/csrc/kernel_mma_ptx.cuh",
+  "sliding_window_attention/csrc/kernel.cu",
+  "sliding_window_attention/csrc/kernel_fwd_f32.cu",
+  "sliding_window_attention/csrc/kernel_fwd_f64.cu",
+  "sliding_window_attention/csrc/kernel_fwd_f16.cu",
+  "sliding_window_attention/csrc/kernel_fwd_bf16.cu",
+  "sliding_window_attention/csrc/kernel_bwd_f32.cu",
+  "sliding_window_attention/csrc/kernel_bwd_f64.cu",
+  "sliding_window_attention/csrc/kernel_bwd_f16.cu",
+  "sliding_window_attention/csrc/kernel_bwd_bf16.cu",
+]
+# Turing and newer, as in setup.py, plus Blackwell. Narrower than the builder's default to
+# keep build time down; intersected with what each CUDA toolkit supports.
+cuda-capabilities = ["7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0"]
+# Same numerics as the setuptools build (setup.py passes --use_fast_math).
+cuda-flags = ["--use_fast_math"]

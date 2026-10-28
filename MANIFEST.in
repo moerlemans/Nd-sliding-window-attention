@@ -1,0 +1,2 @@
+recursive-include sliding_window_attention/csrc *.h *.cuh *.cu *.cpp
+prune tests

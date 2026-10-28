@@ -101,8 +101,7 @@ def test_2d_backward_correctness(setup_2d):
 
 
 # Sweep over window size / register count / batch size. Grid kept at 3x2=6
-# spatial elements so no query gets anywhere near the kernel's 256-neighbor cap
-# even at window_size=2 (which covers the whole grid).
+# spatial elements (window_size=2 covers the whole grid).
 @pytest.mark.parametrize("window_size", [0, 1, 2])
 @pytest.mark.parametrize("num_registers", [0, 1, 2])
 @pytest.mark.parametrize("batch_size", [1, 2, 3])

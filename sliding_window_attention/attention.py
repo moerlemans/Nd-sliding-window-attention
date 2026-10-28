@@ -1,20 +1,17 @@
 import warnings
 import torch
 from torch import nn
-from torch.autograd import Function
 from typing import Optional, Tuple
 
-from . import _C
+# `ops` is torch.ops.sliding_window_attention for the setuptools build (see _ops.py) and a
+# per-build unique namespace under HF kernel-builder. Fake impls and autograd below are
+# registered through add_op_namespace_prefix so they land in the right one in both builds.
+from ._ops import add_op_namespace_prefix, ops
 
 
-# head_dims the grouped CUDA kernels are instantiated for. MUST stay in sync
-# with swa_use_grouped() in csrc/kernel.cu - this is a duplicate of that switch,
-# kept here only so the fallback can be reported at construction time instead of
-# silently at launch time. If you add an instantiation there, add it here.
-#
-# Anything outside this set takes forward_kernel_fused and the non-grouped
-# backward family, which spill to local memory AND do not carry the register
-# split-KV decomposition. It is correct, just markedly slower.
+# head_dims the grouped CUDA kernels are instantiated for. MUST stay in sync with
+# swa_use_grouped() in csrc/kernel_impl.cuh; duplicated here so the slow fallback can
+# be reported at construction time. Other head_dims are correct but markedly slower.
 FAST_HEAD_DIMS = (8, 16, 32, 64, 128, 256)
 
 
@@ -26,57 +23,61 @@ def _fast_head_counts(dim: int) -> list:
     )
 
 
-class SlidingWindowAttentionCudaFunction(Function):
-    @staticmethod
-    def forward(ctx, q, k, v, heads, window_size, num_registers, spatial_dims):
-        # Checked here, not in the kernel: a CPU tensor reaching the kernel is an
-        # illegal memory access that poisons the CUDA context for the whole process.
-        if not (q.is_cuda and k.is_cuda and v.is_cuda):
-            raise ValueError("sliding_window_attention: q, k and v must be CUDA tensors")
-        if not (q.shape == k.shape == v.shape):
-            raise ValueError(f"sliding_window_attention: q, k, v shapes differ: "
-                             f"{tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}")
-        if window_size < 0 or num_registers < 0:
-            raise ValueError(f"sliding_window_attention: radius ({window_size}) and "
-                             f"num_registers ({num_registers}) must be >= 0")
-        # The C++ function now returns the output and the softmax stats (L)
-        output, L = _C.forward(
-            q.contiguous(),
-            k.contiguous(),
-            v.contiguous(),
-            heads,
-            window_size,
-            num_registers,
-            spatial_dims,
-        )
+@torch.library.register_fake(add_op_namespace_prefix("forward"))
+def _forward_fake(q, k, v, heads, radius, num_registers, spatial_dims):
+    # Shapes/dtypes only, for torch.compile tracing. L is fp32 (fp64 for fp64 inputs).
+    batch, tokens, _ = q.shape
+    acc_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+    return torch.empty_like(q), q.new_empty((batch, heads, tokens, 2), dtype=acc_dtype)
 
-        # Save tensors for the backward pass
-        ctx.save_for_backward(q, k, v, output, L)
-        ctx.heads = heads
-        ctx.window_size = window_size
-        ctx.num_registers = num_registers
-        ctx.spatial_dims = spatial_dims
-        return output
 
-    @staticmethod
-    def backward(ctx, grad_output):
-        q, k, v, output, L = ctx.saved_tensors
+@torch.library.register_fake(add_op_namespace_prefix("backward"))
+def _backward_fake(grad_output, q, k, v, output, L, heads, radius, num_registers, spatial_dims):
+    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
 
-        # Call the backward C++ function
-        grad_q, grad_k, grad_v = _C.backward(
-            grad_output.contiguous(),
-            q.contiguous(),
-            k.contiguous(),
-            v.contiguous(),
-            output.contiguous(),
-            L.contiguous(),
-            ctx.heads,
-            ctx.window_size,
-            ctx.num_registers,
-            ctx.spatial_dims,
-        )
 
-        return grad_q, grad_k, grad_v, None, None, None, None
+@torch.library.register_fake(add_op_namespace_prefix("mma_probe_matmul"))
+def _mma_probe_fake(a, b, mode):
+    return a.new_empty((16, 8), dtype=torch.float32)
+
+
+def _setup_context(ctx, inputs, output):
+    q, k, v, heads, radius, num_registers, spatial_dims = inputs
+    out, L = output
+    ctx.save_for_backward(q, k, v, out, L)
+    ctx.params = (heads, radius, num_registers, spatial_dims)
+
+
+def _backward(ctx, grad_output, grad_L):
+    # L is internal (softmax statistics); its gradient is never used.
+    q, k, v, out, L = ctx.saved_tensors
+    grad_q, grad_k, grad_v = ops.backward(grad_output.contiguous(), q, k, v, out, L, *ctx.params)
+    return grad_q, grad_k, grad_v, None, None, None, None
+
+
+torch.library.register_autograd(
+    add_op_namespace_prefix("forward"), _backward, setup_context=_setup_context
+)
+
+
+def sliding_window_attention_flat(q, k, v, heads, radius, num_registers, spatial_dims):
+    """The kernel on (batch, tokens, heads * head_dim) tensors, heads given explicitly.
+
+    The layer and the functional API below both go through here. Differentiable.
+    """
+    # Checked here, not in the kernel: a CPU tensor reaching the kernel is an
+    # illegal memory access that poisons the CUDA context for the whole process.
+    if not (q.is_cuda and k.is_cuda and v.is_cuda):
+        raise ValueError("sliding_window_attention: q, k and v must be CUDA tensors")
+    if not (q.shape == k.shape == v.shape):
+        raise ValueError(f"sliding_window_attention: q, k, v shapes differ: "
+                         f"{tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}")
+    if radius < 0 or num_registers < 0:
+        raise ValueError(f"sliding_window_attention: radius ({radius}) and "
+                         f"num_registers ({num_registers}) must be >= 0")
+    output, _ = ops.forward(q.contiguous(), k.contiguous(), v.contiguous(),
+                            heads, radius, num_registers, list(spatial_dims))
+    return output
 
 
 class SlidingWindowAttentionWithRegisters(nn.Module):
@@ -119,9 +120,7 @@ class SlidingWindowAttentionWithRegisters(nn.Module):
         self.num_registers = num_registers
         self.spatial_dims = spatial_dims
 
-        # Warn here rather than in the CUDA dispatcher: this is a configuration
-        # mistake, and construction is where the user can still act on it. The
-        # dispatcher would only be reached once per launch, in a hot loop.
+        # Warn at construction, where the user can still act on it.
         # head_dims outside FAST_HEAD_DIMS that are multiples of 16 (<= 128) still get
         # the tensor-core path in fp16/bf16, so only warn when neither applies.
         self.uses_grouped_kernel = self.head_dim in FAST_HEAD_DIMS
@@ -169,14 +168,8 @@ class SlidingWindowAttentionWithRegisters(nn.Module):
         q, k, v = self.to_qkv(x).chunk(3, dim=-1)
 
         # Use CUDA implementation
-        output = SlidingWindowAttentionCudaFunction.apply(
-            q,
-            k,
-            v,
-            self.heads,
-            self.radius,
-            self.num_registers,
-            self.spatial_dims_list,
+        output = sliding_window_attention_flat(
+            q, k, v, self.heads, self.radius, self.num_registers, self.spatial_dims_list
         )
         return self.to_out(output)
 
@@ -202,7 +195,7 @@ def sliding_window_attention(
                          f"heads, head_dim) shape, got {tuple(q.shape)}, {tuple(k.shape)}, "
                          f"{tuple(v.shape)}")
     b, t, h, d = q.shape
-    out = SlidingWindowAttentionCudaFunction.apply(
+    out = sliding_window_attention_flat(
         q.reshape(b, t, h * d), k.reshape(b, t, h * d), v.reshape(b, t, h * d),
         h, radius, num_registers, list(spatial_dims) if spatial_dims else [],
     )

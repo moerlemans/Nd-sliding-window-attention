@@ -1,36 +1,24 @@
 """Correctness tests for the key-parallel backward pass.
 
-The backward pass computes grad_k / grad_v with a KEY-parallel kernel, which
-relies on the window predicate being symmetric: query coord qc attends key
-coord kc iff abs(qc_d - kc_d) <= window_size for every axis d. That lets
-kernel.cu enumerate "the queries that attended key j" with the same
-compute_neighbor_ranges helper the forward pass uses, just called with key
-coordinates. If that symmetry argument is ever wrong - or if someone adds an
-asymmetric window (causal, dilated, per-axis radius) without updating the
-backward - gradients silently stop matching the forward pass rather than
-crashing.
+grad_k / grad_v are computed by a KEY-parallel kernel that relies on the window
+predicate being symmetric: query qc attends key kc iff abs(qc_d - kc_d) <= radius
+on every axis d. So "the queries that attended key j" are enumerated with the same
+neighbour-range helper as the forward, called with key coordinates. If that ever
+breaks (e.g. an asymmetric window: causal, dilated, per-axis radius), gradients
+silently stop matching the forward.
 
-These tests exist to catch that. They deliberately concentrate on the cases
-where a symmetry bug would show up first:
+The cases target where a symmetry bug shows up first: small grids where most
+queries are clamped at a boundary, mixed even/odd extents, and num_registers > 0
+(register keys take a separate kernel that reduces over every query).
 
-  * small grids where MOST queries sit on a boundary and the window is clamped,
-    since clamping is the only place the forward and reverse neighbor sets
-    could plausibly diverge;
-  * grids with an even/odd mix of extents, so a query at the low edge and a
-    query at the high edge are both exercised;
-  * num_registers > 0, because register tokens take a different code path
-    (backward_dkv_registers_kernel) that reduces across every query rather
-    than a window.
-
-The oracle is autograd through the masked dense attention built from
-reference.build_nd_window_mask - the same reference the forward tests use, so
-forward and backward are checked against one shared definition of the window.
+The oracle is autograd through masked dense attention from
+reference.build_nd_window_mask, the same reference the forward tests use.
 """
 
 import pytest
 import torch
 
-from sliding_window_attention.attention import SlidingWindowAttentionCudaFunction
+from sliding_window_attention.attention import sliding_window_attention_flat
 from sliding_window_attention.reference import build_nd_window_mask
 
 pytestmark = pytest.mark.skipif(
@@ -65,7 +53,7 @@ def _kernel_grads(q, k, v, heads, window_size, num_registers, spatial_dims, grad
     qq = q.detach().clone().requires_grad_(True)
     kk = k.detach().clone().requires_grad_(True)
     vv = v.detach().clone().requires_grad_(True)
-    out = SlidingWindowAttentionCudaFunction.apply(
+    out = sliding_window_attention_flat(
         qq, kk, vv, heads, window_size, num_registers, list(spatial_dims)
     )
     out.backward(grad_out)
@@ -152,7 +140,7 @@ def test_backward_no_spatial_dims_1d_convention():
     qq = q.detach().clone().requires_grad_(True)
     kk = k.detach().clone().requires_grad_(True)
     vv = v.detach().clone().requires_grad_(True)
-    out = SlidingWindowAttentionCudaFunction.apply(qq, kk, vv, heads, 2, num_registers, [])
+    out = sliding_window_attention_flat(qq, kk, vv, heads, 2, num_registers, [])
     out.backward(grad_out)
 
     for name, r, g in zip(("grad_q", "grad_k", "grad_v"), ref, (qq.grad, kk.grad, vv.grad)):

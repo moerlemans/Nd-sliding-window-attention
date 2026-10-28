@@ -1,0 +1,163 @@
+# Build the kernel with HF kernel-builder (Nix) on Hugging Face Jobs and upload it to the
+# Kernel Hub (repo-id/version from build.toml). Manual only; does nothing without the
+# HF_TOKEN secret (token with job.write + write access to the kernel repo).
+#
+# Uses `hf jobs run` directly (same image and Nix setup as huggingface/kernel-builder-job)
+# so it can set a job timeout and pass the token as a secret.
+#
+# All variants do not fit one job: split them into variant_groups, e.g.
+# "torch214-cu130-x86_64-linux torch214-cu126-x86_64-linux; torch213-cu130-x86_64-linux ...".
+# One HF job per group; uploads of single variants are additive. The first upload creates
+# the v<version> branch, so keep max_parallel = 1 until it exists.
+name: HF Kernel Hub build
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant_groups:
+        description: "Variants, space-separated; ';' separates HF jobs. 'all' = every variant in one job."
+        required: true
+        default: "torch214-cu130-x86_64-linux"
+      upload:
+        description: "Upload to the Hub (build-and-upload). Off = build only."
+        type: boolean
+        default: false
+      private:
+        description: "Create the Hub repo as private (first upload only)."
+        type: boolean
+        default: false
+      namespace:
+        description: "HF user/org that runs (and pays for) the jobs."
+        required: true
+        default: "moerlemans"
+      flavor:
+        description: "HF Jobs CPU flavor (cpu-xl = 16 vCPU / 124 GB)."
+        default: "cpu-xl"
+      timeout:
+        description: "Per-job timeout (s/m/h)."
+        default: "6h"
+      max_jobs:
+        description: "kernel-builder --max-jobs (variants built at once)."
+        default: "1"
+      cores:
+        description: "kernel-builder --cores (cores per variant build)."
+        default: "16"
+      max_parallel:
+        description: "HF jobs running at once (keep 1 until the v<version> branch exists)."
+        default: "1"
+      image:
+        description: "Job image (ships Nix + kernel-builder)."
+        default: "ghcr.io/huggingface/kernel-builder-job:latest"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      groups: ${{ steps.plan.outputs.groups }}
+      enabled: ${{ steps.plan.outputs.enabled }}
+    steps:
+      - id: plan
+        env:
+          HAS_TOKEN: ${{ secrets.HF_TOKEN != '' }}
+          GROUPS_IN: ${{ inputs.variant_groups }}
+          NUMS: "${{ inputs.max_jobs }} ${{ inputs.cores }} ${{ inputs.max_parallel }}"
+          NAMESPACE: ${{ inputs.namespace }}
+          FLAVOR: ${{ inputs.flavor }}
+          TIMEOUT: ${{ inputs.timeout }}
+          IMAGE: ${{ inputs.image }}
+        shell: python
+        run: |
+          import json, os, re
+          def check(name, value, pattern):
+              if not re.fullmatch(pattern, value):
+                  raise SystemExit(f"invalid {name}: {value!r}")
+          for n in os.environ["NUMS"].split():
+              check("number", n, r"[1-9][0-9]{0,2}")
+          check("namespace", os.environ["NAMESPACE"], r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+          check("flavor", os.environ["FLAVOR"], r"[a-z0-9-]+")
+          check("timeout", os.environ["TIMEOUT"], r"[0-9]+(\.[0-9]+)?[smhd]?")
+          check("image", os.environ["IMAGE"], r"[A-Za-z0-9./:@_-]+")
+          groups = [" ".join(g.split()) for g in os.environ["GROUPS_IN"].split(";") if g.strip()]
+          for g in groups:
+              check("variant group", g, r"all|[a-z0-9_.-]+( [a-z0-9_.-]+)*")
+          if not groups:
+              raise SystemExit("no variants given")
+          enabled = os.environ["HAS_TOKEN"] == "true"
+          if not enabled:
+              print("::notice::HF_TOKEN secret not set - nothing to do.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"groups={json.dumps(groups)}\nenabled={str(enabled).lower()}\n")
+          print("groups:", groups)
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 370
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix:
+        variants: ${{ fromJSON(needs.plan.outputs.groups) }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "huggingface_hub==2.3.0"
+      - name: Build on HF Jobs
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          SHA: ${{ github.sha }}
+          VARIANTS: ${{ matrix.variants }}
+          UPLOAD: ${{ inputs.upload }}
+          PRIVATE: ${{ inputs.private }}
+          MAX_JOBS: ${{ inputs.max_jobs }}
+          CORES: ${{ inputs.cores }}
+          NAMESPACE: ${{ inputs.namespace }}
+          FLAVOR: ${{ inputs.flavor }}
+          TIMEOUT: ${{ inputs.timeout }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          # Runs inside the job (POSIX sh). Nix setup copied from huggingface/kernel-builder-job.
+          cat > job.sh <<'EOF'
+          set -eu
+          grep -v -E 'sandbox|filter-syscalls' /etc/nix/nix.conf > /tmp/nix.conf
+          echo 'sandbox = true' >> /tmp/nix.conf
+          echo 'filter-syscalls = true' >> /tmp/nix.conf
+          echo 'accept-flake-config = true' >> /tmp/nix.conf
+          mv /tmp/nix.conf /etc/nix/nix.conf
+          cd /tmp
+          export GIT_LFS_SKIP_SMUDGE=1
+          git clone "$REPO_URL" kernel
+          cd kernel
+          git checkout "$SHA"
+          if [ ! -f flake.lock ]; then
+            # Uploads must be pinned and clean. A build-only run prints a lock to commit.
+            [ "$UPLOAD" = "true" ] && { echo "ERROR: commit flake.lock before uploading"; exit 1; }
+            nix flake lock
+            echo "----- flake.lock (commit this file) -----"; cat flake.lock; echo "----- end flake.lock -----"
+          fi
+          kernel-builder check-config
+          NIX="--max-jobs $MAX_JOBS --cores $CORES -L"
+          UP=""
+          [ "$PRIVATE" = "true" ] && UP="--private"
+          if [ "$VARIANTS" = "all" ]; then
+            if [ "$UPLOAD" = "true" ]; then kernel-builder build-and-upload $NIX $UP
+            else kernel-builder build-and-copy $NIX; fi
+          else
+            for v in $VARIANTS; do
+              echo "=== $v"
+              if [ "$UPLOAD" = "true" ]; then kernel-builder build-and-upload --variant "$v" $NIX $UP
+              else kernel-builder build --variant "$v" $NIX; fi
+            done
+          fi
+          EOF
+          hf jobs run --namespace "$NAMESPACE" --flavor "$FLAVOR" --timeout "$TIMEOUT" \
+            --name "swa-kernel-build" --secrets HF_TOKEN \
+            -e REPO_URL="$REPO_URL" -e SHA="$SHA" -e VARIANTS="$VARIANTS" \
+            -e UPLOAD="$UPLOAD" -e PRIVATE="$PRIVATE" -e MAX_JOBS="$MAX_JOBS" -e CORES="$CORES" \
+            "$IMAGE" sh -c "$(cat job.sh)"

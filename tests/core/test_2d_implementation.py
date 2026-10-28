@@ -10,9 +10,7 @@ def test_2d_implementation():
     batch_size = 1
     height, width = 3, 3
     num_registers = 1
-    # Registers occupy real token slots: the kernel's layout is
-    # num_registers + prod(spatial_dims) == seq_len. This used to be
-    # height*width, one short, so the kernel indexed past the end.
+    # Registers occupy real token slots: seq_len = num_registers + prod(spatial_dims).
     seq_len = num_registers + height * width  # 1 + 9
     embed_dim = 16
     heads = 2

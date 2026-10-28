@@ -1,15 +1,30 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel", "torch>=1.12.0", "ninja"]
+requires = ["setuptools>=64", "wheel", "torch>=2.5", "ninja"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sliding_window_attention"
+name = "nd-sliding-window-attention"
 version = "0.1.0"
-description = "Sliding Window Attention with Registers - CUDA implementation"
+description = "N-dimensional sliding window attention with register tokens: a fused CUDA kernel for PyTorch"
+readme = "README.md"
 authors = [{name = "Marek Oerlemans"}]
+# Table form, not the SPDX string: with --no-build-isolation the user's setuptools reads
+# this file, and setuptools < 77 rejects `license = "MIT"`.
 license = {text = "MIT"}
-requires-python = ">=3.8"
-dependencies = ["torch>=1.12.0"]
+requires-python = ">=3.10"
+dependencies = ["torch>=2.5"]
+keywords = ["attention", "sliding window", "cuda", "pytorch", "transformer"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/moerlemans/Nd-sliding-window-attention"
+Issues = "https://github.com/moerlemans/Nd-sliding-window-attention/issues"
 
 [project.optional-dependencies]
 dev = ["pytest"]

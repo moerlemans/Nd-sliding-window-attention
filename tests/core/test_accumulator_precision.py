@@ -1,35 +1,20 @@
 """Accumulator width: error must not grow with sequence length.
 
-WHY THIS EXISTS. The kernel used to accumulate the online-softmax state
-(`m_i`, `l_i`, the output accumulator) and the backward gradient accumulators in
-`scalar_t` rather than fp32, and `ATOMIC_ADD` accumulated grad_k/grad_v directly
-into reduced-precision memory. Those are running sums over the whole key set -
-`seq_len` terms for a register query, 50184 of them for a 224x224 patch-1 grid.
+The online-softmax state, the output accumulator and the gradient accumulators are
+running sums over the whole key set (every token, for a register query). In bf16/fp16
+they would lose precision as the sum grows: once `l_i` is ~1e3, small terms are
+swamped (`1000 + 0.5 == 1000` in bf16) and late keys stop contributing.
 
-bf16 has 8 mantissa bits, so two things went wrong. Rounding compounded at ~0.4%
-per add; and worse, once `l_i` reached ~1e3 a term below ~4 was SWAMPED -
-`1000 + 0.5 == 1000` exactly - so late keys stopped contributing and the sum
-silently stalled. Measured against an fp64 reference, forward error was 2.7e-2 in
-bf16 at 204 tokens (tolerance 2e-2) and 8.0e-3 in fp16 at 792 (tolerance 5e-3),
-growing with sequence length, while fp32 passed 30x inside tolerance - i.e. the
-algorithm was right and only the accumulator width was wrong.
-
-THE EXISTING SUITE DID NOT CATCH THIS, and could not have: every other test uses
-a short sequence and a fixed tolerance, and at short sequence lengths the error
-is still inside tolerance. A kernel that is correct at 204 tokens and useless at
-50184 passes all of them.
-
-So the assertion here is deliberately not "error < tol at size N". It is that the
-error DOES NOT GROW as the sequence gets longer. That is the property which
-distinguishes a single unavoidable rounding into the output dtype from an
-accumulation that degrades without bound, and it is the only form of this test
-that extrapolates to sequence lengths too large to run in CI.
+Short-sequence tests with a fixed tolerance cannot catch this, since the error is
+still small there. So the assertion is that error DOES NOT GROW with sequence length:
+that separates one unavoidable rounding into the output dtype from accumulation
+that degrades without bound, and it extrapolates to sizes too large to run in CI.
 """
 
 import pytest
 import torch
 
-from sliding_window_attention.attention import SlidingWindowAttentionCudaFunction
+from sliding_window_attention.attention import sliding_window_attention_flat
 from sliding_window_attention.reference import build_nd_window_mask
 
 pytestmark = pytest.mark.skipif(
@@ -42,16 +27,9 @@ DIM, HEADS, WINDOW, NUM_REGISTERS = 96, 3, 2, 8
 # query grows 4x. Small enough for CI; the ratio is what carries the signal.
 SMALL_GRID, LARGE_GRID = 10, 20
 
-# A fixed rounding into the output dtype is dtype-dependent but size-independent,
-# so the ratio should sit near 1. Anything approaching the ~3.8x growth in key
-# count means accumulation error is back.
-#
-# Measured on the fixed kernel over 5 seeds: forward 1.04-1.16, gradient
-# 0.57-1.16. 1.5 sits clear of that spread while staying well under the growth a
-# regression would produce. NB an earlier draft of this file used 2.0 against
-# UNNORMALISED gradient error, which ran 1.17-1.86 seed to seed - that would have
-# been an intermittently failing test. See _grad_error for why normalising is
-# what made the gradient ratio flat.
+# A fixed rounding into the output dtype is size-independent, so the ratio should sit
+# near 1. Anything approaching the ~3.8x growth in key count means accumulation error.
+# 1.5 sits clear of seed-to-seed spread (gradient error is normalised, see _grad_error).
 MAX_GROWTH = 1.5
 
 
@@ -59,11 +37,7 @@ _MASK_CACHE = {}
 
 
 def _mask(grid):
-    """Memoized. build_nd_window_mask is an O(n^2) Python loop with a tensor
-    write per element - 73s at grid 20, which is essentially the whole runtime of
-    this file. It is a pure function of its arguments and callers here only read
-    it (via masked_fill), so one build per grid is enough.
-    """
+    """Memoized: build_nd_window_mask is slow at these sizes and callers only read it."""
     if grid not in _MASK_CACHE:
         _MASK_CACHE[grid] = build_nd_window_mask(
             [grid, grid], WINDOW, NUM_REGISTERS, "cuda"
@@ -74,10 +48,8 @@ def _mask(grid):
 def _inputs(grid, dtype, seed=0):
     """Inputs rounded to `dtype` first, then promoted to fp64 for the reference.
 
-    Without the round-trip the reference starts from exact values while the
-    kernel starts from rounded ones, and the comparison charges the kernel for
-    input quantisation it did not cause - ~0.4% in bf16, which is larger than
-    the effect under test.
+    Otherwise the comparison charges the kernel for input quantisation (~0.4% in
+    bf16), which is larger than the effect under test.
     """
     torch.manual_seed(seed)
     n = NUM_REGISTERS + grid * grid
@@ -101,7 +73,7 @@ def _forward_error(grid, dtype):
     n, base = _inputs(grid, dtype)
     mask = _mask(grid)
     ref = _reference(base, grid, mask)
-    ours = SlidingWindowAttentionCudaFunction.apply(
+    ours = sliding_window_attention_flat(
         *[t.to(dtype) for t in base], HEADS, WINDOW, NUM_REGISTERS, [grid, grid]
     )
     return float((ours.double() - ref).abs().max())
@@ -110,22 +82,13 @@ def _forward_error(grid, dtype):
 def _grad_error(grid, dtype):
     """Worst gradient error, RELATIVE to the gradient's own magnitude.
 
-    grad_k/grad_v are the sensitive ones: they are accumulated across every query
-    that attends a given key - the whole sequence for a register key - via
-    atomics, which is where the third instance of this bug lived.
+    grad_k/grad_v are accumulated across every query attending a key (the whole
+    sequence for a register key), so they are the sensitive ones.
 
-    The normalisation is load-bearing, not cosmetic. A register key's gradient is
-    a SUM over every query attending it, so going from a 10^2 to a 20^2 grid puts
-    ~3.8x more terms in that sum and the gradient itself gets correspondingly
-    larger. Absolute error therefore grows with grid size even when the kernel is
-    perfectly correct, which is measuring the wrong thing: unnormalised ratios ran
-    1.17-1.86 across seeds, versus 0.57-1.16 normalised. Dividing by the reference
-    magnitude leaves only the per-element relative accuracy, which is the quantity
-    that is supposed to be size-independent - and it lets the threshold be tight
-    enough to actually catch a regression.
-
-    Contrast the forward pass, which needs no such treatment: softmax output is a
-    convex combination of values, so its magnitude does not grow with key count.
+    The normalisation is load-bearing: a register key's gradient is a sum over all
+    queries, so it grows with grid size and absolute error grows with it even when
+    the kernel is correct. Relative error is what should be size-independent.
+    The forward needs no such treatment: softmax output is a convex combination.
     """
     n, base = _inputs(grid, dtype)
     mask = _mask(grid)
@@ -135,7 +98,7 @@ def _grad_error(grid, dtype):
     ref_g = torch.autograd.grad(_reference(ref_in, grid, mask), ref_in, go)
 
     our_in = [t.to(dtype).clone().requires_grad_(True) for t in base]
-    out = SlidingWindowAttentionCudaFunction.apply(
+    out = sliding_window_attention_flat(
         *our_in, HEADS, WINDOW, NUM_REGISTERS, [grid, grid]
     )
     our_g = torch.autograd.grad(out, our_in, go.to(dtype))
@@ -186,18 +149,15 @@ def test_gradient_error_does_not_grow_with_seq_len(dtype):
 def test_softmax_stats_buffer_is_promoted(dtype, expected):
     """L (max_logit, l_sum) must be stored in fp32, never in the input dtype.
 
-    Structural rather than numerical, so it fails loudly and instantly if the
-    allocation regresses. This is what FlashAttention does - torch's own SDPA
-    returns its logsumexp as float32 even for fp16 inputs - and the reason is
-    range: l_sum counts up to seq_len, and near 50184 the bf16 grid spacing is
-    256, which would quantise it to about three significant figures.
+    As in FlashAttention/SDPA (logsumexp is fp32 even for fp16 inputs): l_sum counts
+    up to seq_len, which bf16 would quantise to about three significant figures.
     """
-    import sliding_window_attention._C as _C
+    from sliding_window_attention.attention import ops
 
     q, k, v = (
         torch.randn(1, 24, DIM, device="cuda", dtype=dtype) for _ in range(3)
     )
-    _, L = _C.forward(q, k, v, HEADS, WINDOW, NUM_REGISTERS, [16])
+    _, L = ops.forward(q, k, v, HEADS, WINDOW, NUM_REGISTERS, [16])
     assert L.dtype is expected, (
         f"L buffer is {L.dtype} for {dtype} inputs, expected {expected}. "
         "Storing the softmax statistics in reduced precision undoes the "
@@ -208,16 +168,14 @@ def test_softmax_stats_buffer_is_promoted(dtype, expected):
 def test_register_query_attends_whole_sequence_accurately():
     """The worst case, isolated.
 
-    A register query attends to EVERY key (kernel.cu's register branch), so it
-    accumulates the most terms of any row and fails first. Checking register
-    rows specifically stops a regression from hiding behind the many patch rows,
-    which only ever sum ~25 neighbours and stay accurate either way.
+    A register query attends to EVERY key, so it accumulates the most terms and
+    fails first; patch rows only sum ~25 neighbours and could hide a failure.
     """
     grid, dtype = LARGE_GRID, torch.bfloat16
     n, base = _inputs(grid, dtype)
     mask = _mask(grid)
     ref = _reference(base, grid, mask)
-    ours = SlidingWindowAttentionCudaFunction.apply(
+    ours = sliding_window_attention_flat(
         *[t.to(dtype) for t in base], HEADS, WINDOW, NUM_REGISTERS, [grid, grid]
     )
     reg_err = float((ours.double() - ref)[:, :NUM_REGISTERS].abs().max())

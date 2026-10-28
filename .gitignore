@@ -15,3 +15,9 @@ venv/
 .venv/
 .idea/
 .vscode/
+
+# HF kernel-builder: generated into the source tree by local (CMake) builds, and the
+# Nix result symlink. (build/ above also holds kernel-builder's build-and-copy output.)
+/torch-ext/*/_ops.py
+/torch-ext/registration.h
+/result*

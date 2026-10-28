@@ -4,14 +4,10 @@ from sliding_window_attention.attention import SlidingWindowAttentionWithRegiste
 
 
 def test_window_larger_than_256_neighbors_matches_reference():
-    """Regression test for a fixed bug: the CUDA kernel used to enumerate
-    in-window neighbors into a fixed-size 256-element buffer and silently
-    truncate anything beyond that, producing wrong (non-normalized) output
-    for any query whose window exceeded 256 keys. The kernel now computes
-    attention inline per-neighbor with no such buffer, so window size is no
-    longer capped. This test uses a window with ~401 neighbors per query
-    (window_size=200) to positively confirm the fix, not just that nothing
-    crashes.
+    """Windows larger than 256 keys must be handled in full, not truncated.
+
+    Uses window_size=200 (~401 neighbors per query) and checks the output against
+    a reference, not just that nothing crashes.
     """
     torch.manual_seed(0)
     embed_dim, num_heads, num_registers = 8, 2, 1

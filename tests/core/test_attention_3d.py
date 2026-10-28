@@ -10,9 +10,7 @@ from sliding_window_attention.reference import build_nd_window_mask
 def setup_3d():
     """Provides a standard setup for 3D correctness tests.
 
-    Volume is kept small (2x2x2 = 8 spatial elements) with window_size=1 so
-    that no query comes anywhere near the kernel's current 256-neighbor
-    enumeration cap.
+    Volume is kept small (2x2x2 = 8 spatial elements) with window_size=1.
     """
     config = {
         "embed_dim": 4,

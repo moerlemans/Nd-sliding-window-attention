@@ -86,11 +86,7 @@ def test_1d_forward_correctness(setup_1d):
 def test_1d_backward_correctness(setup_1d):
     """Uses gradcheck to verify the backward pass.
 
-    gradcheck's finite-difference numerical gradient is unreliable in float32
-    (torch itself warns: "This check will likely fail if all the inputs are
-    not ... double precision") - a prior float32 version of this test failed
-    even though the analytical gradient is correct, confirmed by the same
-    check passing cleanly in double precision. Cast to double here instead.
+    gradcheck's finite differences are unreliable in float32, so cast to double.
     """
     attn, x, _ = setup_1d
     attn = attn.double()
@@ -138,7 +134,7 @@ def _run_1d_forward_reference(embed_dim, num_heads, window_size, num_registers, 
 
 
 # Sweep over window size / register count / batch size. Kept small (seq_len=6,
-# window_size<=2) so no query gets anywhere near the kernel's 256-neighbor cap.
+# window_size<=2).
 @pytest.mark.parametrize("window_size", [0, 1, 2])
 @pytest.mark.parametrize("num_registers", [0, 1, 2])
 @pytest.mark.parametrize("batch_size", [1, 2, 3])

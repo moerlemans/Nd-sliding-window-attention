@@ -1,63 +1,24 @@
 // ============================================================================
-// Tensor-core (WMMA) windowed attention — N-dimensional.
+// Tensor-core windowed attention, N-dimensional.
 //
-// The one idea that makes this rank-agnostic:
-//
-//   A query tile is 16 CONSECUTIVE queries along the LAST spatial axis.
-//
-// Those 16 queries share their coordinates on every other axis, so their
-// windows on those axes are identical intervals. Only the last axis differs.
-// Two consequences, both independent of rank:
-//
+// A query tile is 16 CONSECUTIVE queries along the LAST spatial axis. They share
+// their coordinates (and hence window intervals) on every other axis, so:
 //   * the union of their key sets is the shared box dilated by 2r on ONE axis,
 //     so the tile waste is (16 + 2r) / (2r + 1) at every rank;
 //   * the per-(query,key) mask collapses to |q_last - k_last| <= r, a single
 //     1-D comparison, so no rank-dependent code appears in the inner loop.
 //
 // Key enumeration reuses compute_neighbor_ranges / walk_begin / SWA_WALK_NEXT
-// unchanged, with only the last axis's range widened. kernel.cu warns that a
-// second neighbour-set implementation is a second place for forward and
-// backward to disagree; this deliberately does not create one.
+// with only the last axis's range widened: forward and backward must enumerate
+// the same neighbour set, so there is no second implementation of it.
 //
-// WMMA rather than raw mma.sync PTX: the fragment layouts are then the
-// compiler's problem, not ours. The cost is a little flexibility we do not yet
-// need. NOTE: that cost is now known to be large - see "What still costs" at
-// the bottom of this header.
+// Two families: WMMA kernels (scores round-tripped through shared memory), and
+// register-resident kernels on raw mma.m16n8k16 (kernel_mma_ptx.cuh).
 //
-// ---------------------------------------------------------------------------
-// STAGING DISCIPLINE (added after the fa10c45 A6000 regression)
-//
-// The first version of these kernels moved global -> shared with
-//
-//     for (int i = lane; i < 16 * head_dim; i += 32) {
-//         const int row = i / head_dim, d = i % head_dim;   // <-- runtime div
-//         Ks[i] = cvt(k_ptr[(bh * seq_len + k_idx[row]) * head_dim + d]);
-//     }
-//
-// which measured ~45 SASS instructions per lane to move FOUR BYTES. Three
-// separate mistakes, all of them fixed below and all of them worth naming so
-// they are not reintroduced:
-//
-//   1. `head_dim` is a runtime kernel argument, so `i / head_dim` and
-//      `i % head_dim` each compiled to a magic-number reciprocal sequence
-//      (I2F.RP / MUFU.RCP / IMAD.HI.U32 / fixups) - ~17 instructions per
-//      iteration, executed 32 times per chunk per lane. swa_mma_tile_iter
-//      below walks (row, col) as a strength-reduced odometer instead: one
-//      division at setup, three integer ops per step, any head_dim.
-//
-//   2. `k_idx` was a per-thread `int[16]` indexed by a runtime row, so ptxas
-//      put it in LOCAL memory (measured: STACK:288 vs the scalar kernel's 128)
-//      and every staged element paid an LDL *in the dependency chain ahead of
-//      its LDG*. The chunk's key indices are warp-uniform, so they now live in
-//      a 64-byte shared array per warp.
-//
-//   3. Elements were moved one at a time: LDG.E.U16 / STS.U16, i.e. 2 bytes per
-//      instruction, where the scalar kernel has always used SWA_VEC_LD. Staging
-//      now moves SWA_MMA_VEC elements (16 bytes) per instruction.
-//
-// Together those turn the staging loop from ~45 instructions per 4 bytes into
-// ~10 per 16 bytes.
-// ---------------------------------------------------------------------------
+// Staging (global -> shared): no runtime division by head_dim per element (use
+// swa_mma_tile_iter), warp-uniform key indices in shared memory rather than a
+// runtime-indexed per-thread array, and 16 bytes per instruction.
+// ============================================================================
 
 #pragma once
 
@@ -66,16 +27,14 @@
 #include <cuda_bf16.h>
 #include "kernel_mma_ptx.cuh"
 
-// The kernel template must be DECLARED in every pass, or the launch site fails
-// to compile - but wmma::fragment is a device-only type, and bf16 fragments
-// additionally need sm_80 while fp16 needs only sm_70. So the BODY is wrapped in
-// `if constexpr (swa_mma_ok<scalar_t>::value)`, which discards it (rather than
-// merely making it unreachable) in the host pass, on pre-sm_70 devices, and for
-// bf16 on sm_70-sm_75. The host dispatcher gates on the device's real
-// capability, so a discarded body is never launched.
-// Defined (guarded) in kernel_mma_ptx.cuh, which this file includes above, so
-// that the PTX primitives cannot silently see SWA_ARCH == 0 through an include
-// ordering accident. Re-stated here only for readers; the guard is what matters.
+// The kernel template must be DECLARED in every pass, but wmma::fragment is
+// device-only, and bf16 fragments need sm_80 while fp16 needs sm_70. So the BODY
+// is wrapped in `if constexpr (swa_mma_ok<scalar_t>::value)`, which discards it in
+// the host pass, on pre-sm_70 devices, and for bf16 below sm_80. The host
+// dispatcher gates on the device's real capability, so a discarded body is never
+// launched.
+// SWA_ARCH is defined (guarded) in kernel_mma_ptx.cuh; it must not depend on
+// include order.
 #if !defined(SWA_ARCH)
 #  error "SWA_ARCH must come from kernel_mma_ptx.cuh - check the include order"
 #endif
@@ -88,45 +47,29 @@ template <typename T> struct swa_mma_ok {
 
 #define SWA_MMA_TILE 16   // queries per tile, and keys per chunk (WMMA M=N=K=16)
 
-// Elements moved per staging instruction. 8 x 16 bits = 16 B, the widest load
-// the hardware has. head_dim % 16 == 0 is enforced by swa_mma_head_dim_ok, so
-// head_dim is always a multiple of SWA_MMA_VEC and every row of a staged tile
-// starts on a 16-byte boundary.
+// Elements moved per staging instruction: 8 x 16 bits = 16 B, the widest load.
+// head_dim % 16 == 0 (swa_mma_head_dim_ok), so every staged row starts on a
+// 16-byte boundary.
 #define SWA_MMA_VEC 8
 
 // ---------------------------------------------------------------------------
-// SHARED-MEMORY ROW STRIDES. Deliberately NOT head_dim / 16.
+// SHARED-MEMORY ROW STRIDES. Deliberately NOT head_dim.
 //
-// A [16 x head_dim] half tile stored at ld = head_dim has a row stride of
-// head_dim * 2 bytes, which for every head_dim we accept (a multiple of 16) is
-// a multiple of 32 bytes - and at head_dim = 64 it is exactly 128 B, the full
-// width of shared memory. So EVERY row of the tile starts on bank 0. ldmatrix
-// takes one row address per lane, so each load_matrix_sync below serialised
-// ~8 ways against the banks.
-//
-// Padding the stride by SWA_MMA_VEC elements (16 B) spreads the 16 rows over 8
-// banks instead of 1, and keeps each row 16-byte aligned - which ldmatrix
-// requires, and which wmma::load_matrix_sync separately requires by demanding
-// ldm be a multiple of 16 B / sizeof(element) = 8 for 16-bit types.
-//
-// FlashAttention-2 solves the identical problem by composing Swizzle<3,3,3>
-// onto its shared layout atom (the CUTLASS comment there names the same
-// failure: "thread 0-7 write to the first page and thread 8-15 to the second
-// page, to the same banks"). Padding is the cheaper equivalent when the layout
-// is a plain array we index ourselves rather than a cute::Layout.
+// At ld = head_dim the row stride is a multiple of 32 B (128 B at head_dim 64),
+// so every row of a tile starts on the same bank and ldmatrix serialises ~8 ways.
+// Padding by SWA_MMA_VEC elements (16 B) spreads the rows over 8 banks and keeps
+// each row 16-byte aligned, as ldmatrix and wmma::load_matrix_sync require.
+// (FlashAttention-2 swizzles its shared layout for the same reason.)
 #define SWA_MMA_LDH(hd) ((hd) + SWA_MMA_VEC)
 
-// Same story one size down, for the 16x16 fp32 score scratch. At ld = 16 the
-// row stride is 64 B, so the softmax loop's Ss[lane * ld + j] puts 16 lanes on
-// 2 banks - an 8-way conflict on the hottest serial loop in the kernel. ld = 20
-// spreads them over 8 banks (2-way) and stays a multiple of 4, which
+// Same for the 16x16 fp32 score scratch: ld = 16 puts 16 lanes on 2 banks in the
+// softmax loop. ld = 20 spreads them over 8 banks and stays a multiple of 4, as
 // wmma::store_matrix_sync requires for an fp32 accumulator.
 #define SWA_MMA_LDS 20
 
-// c10 scalar type -> the type WMMA wants.
-// Primary template maps to __half so that a stray instantiation still PARSES.
-// It is never launched: swa_use_mma() rejects every dtype but fp16/bf16, and
-// the dispatcher guards the launch with `if constexpr` besides.
+// c10 scalar type -> the type WMMA wants. The primary template maps to __half so
+// a stray instantiation still parses; it is never launched (swa_use_mma() rejects
+// every dtype but fp16/bf16).
 template <typename scalar_t> struct swa_mma_type { using type = __half; };
 template <> struct swa_mma_type<c10::Half>     { using type = __half; };
 template <> struct swa_mma_type<c10::BFloat16> { using type = __nv_bfloat16; };
@@ -144,14 +87,10 @@ static inline bool swa_mma_head_dim_ok(int head_dim) {
 // Shared-memory budget.
 //
 // ONE definition each, called from both the kernel (to carve its slab) and the
-// launcher (to size the allocation). These used to be two hand-kept copies of
-// the same arithmetic in two files; they must agree exactly or the kernel reads
-// another warp's scratch, which is a silent wrong-answer bug rather than a
-// crash. head_dim % 16 == 0 keeps every term a multiple of 16 bytes, so the
-// per-warp slabs stay aligned for the 16-byte staging bundles.
+// launcher (to size the allocation). They must agree exactly, or the kernel
+// reads another warp's scratch. head_dim % 16 == 0 keeps every term a multiple
+// of 16 bytes, so the per-warp slabs stay aligned for 16-byte staging.
 // ---------------------------------------------------------------------------
-// Three int[16] per warp: the tile's own row indices, the chunk's row indices,
-// and the chunk's last-axis coordinates.
 #define SWA_MMA_ROWIDX_BYTES ((size_t)(3 * SWA_MMA_TILE) * sizeof(int))
 
 // The fp32 ACCUMULATORS (Os, dQs, dKs, dVs) keep an unpadded stride of
@@ -184,24 +123,22 @@ __host__ __device__ static inline size_t swa_mma_bdkv_smem(int head_dim) {
 
 // ---------------------------------------------------------------------------
 // A strength-reduced (row, col) odometer over a [SWA_MMA_TILE x head_dim] tile
-// visited SWA_MMA_VEC elements at a time by a whole warp.
+// visited SWA_MMA_VEC elements at a time.
 //
 // Flat slot t maps to row = t / vpr, col = t % vpr with vpr = head_dim / VEC.
-// Advancing by 32 slots is a CONSTANT (row, col) delta, so the division happens
-// once in the constructor and never in the loop. See mistake (1) above.
+// Advancing by a fixed slot count is a CONSTANT (row, col) delta, so the division
+// happens once in the constructor and never in the loop.
 // ---------------------------------------------------------------------------
 struct swa_mma_tile_iter {
     int row, col;
     int vpr, d_row, d_col;
 
     // `tid`/`nthreads` rather than a hardwired lane/32, so the same walk serves
-    // a single warp staging its own tile AND a whole block cooperating on one
-    // shared tile. The advance is a constant (row, col) delta either way.
+    // a single warp staging its own tile AND a whole block staging a shared tile.
     int nrows;
 
-    // `nrows` defaults to SWA_MMA_TILE so every existing caller is unchanged.
-    // The register forward passes KC for its KEY box, which is decoupled from
-    // the 16-query tile - see SWA_MMA_KEYS.
+    // `nrows` defaults to SWA_MMA_TILE. The register forward passes KC for its
+    // KEY box, which is decoupled from the 16-query tile (see SWA_MMA_KEYS).
     __device__ __forceinline__ swa_mma_tile_iter(int tid, int head_dim,
                                                  int nthreads = 32,
                                                  int rows = SWA_MMA_TILE) {
@@ -224,18 +161,13 @@ struct swa_mma_tile_iter {
 // Stage one or two [SWA_MMA_TILE x head_dim] tiles from global into shared.
 //
 // `rows` is the warp's SHARED array of sequence indices, one per tile row; a
-// negative entry zero-fills that row (padding lanes of a short chunk, and
-// queries past the end of the last axis). Pass b_src == nullptr to stage a
-// single tensor - the call is __forceinline__ and the argument is a literal at
-// every such site, so the second half compiles away.
+// negative entry zero-fills that row (padding of a short chunk, and queries past
+// the end of the last axis). Pass b_src == nullptr to stage a single tensor; the
+// argument is a literal at every such site, so the second half compiles away.
 //
-// mma_t and scalar_t are the same 16-bit format (c10::Half/__half,
-// c10::BFloat16/__nv_bfloat16), so moving a bundle across is a reinterpretation
-// and not a conversion. The old code round-tripped every element through float.
+// mma_t and scalar_t are the same 16-bit format, so a bundle is copied, not
+// converted.
 // ---------------------------------------------------------------------------
-// `head_dim` is the GLOBAL row stride (the real tensor layout); `smem_ld` is the
-// padded shared one - see SWA_MMA_LDH. They are different numbers and mixing
-// them up is silent corruption, so both are named explicitly.
 template <typename scalar_t, typename mma_t, bool INDEX32 = false>
 __device__ __forceinline__ void swa_mma_stage(
     const scalar_t* __restrict__ a_src, mma_t* __restrict__ a_dst,
@@ -244,11 +176,9 @@ __device__ __forceinline__ void swa_mma_stage(
     int head_dim, int smem_ld, int lane, int nthreads = 32,
     int nrows = SWA_MMA_TILE) {
 
-    // The bundle is moved as an OPAQUE 16-byte value, not as swa_vec<scalar_t,8>.
-    // Staging is a pure copy - no element ever needs interpreting - and going
-    // through a struct of eight c10::Half made ptxas pack and unpack the halves
-    // byte-wise: 24 PRMT per iteration, measured, which was ~40% of the loop.
-    // uint4 is the same 16 bytes with no element type at all.
+    // The bundle is moved as an OPAQUE 16-byte value (uint4), not as
+    // swa_vec<scalar_t,8>: going through a struct of c10::Half makes ptxas pack
+    // and unpack the halves byte-wise.
     static_assert(SWA_MMA_VEC * sizeof(scalar_t) == sizeof(uint4),
                   "staging bundle must be exactly 16 bytes");
     const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
@@ -276,13 +206,9 @@ __device__ __forceinline__ void swa_mma_stage(
 }
 
 // ---------------------------------------------------------------------------
-// Asynchronous twin of swa_mma_stage: issues cp.async instead of LDG->STS, so
-// the copy overlaps whatever the warp does next. Identical addressing and
-// identical zero-fill semantics for negative rows, so a caller can swap one for
-// the other without any other change.
-//
-// The caller is responsible for swa_cp_async_commit() after the last issue and
-// for waiting before the data is read - that split is the entire point.
+// Asynchronous twin of swa_mma_stage: issues cp.async instead of LDG->STS.
+// Identical addressing and zero-fill semantics for negative rows. The caller
+// must swa_cp_async_commit() after the last issue and wait before reading.
 // ---------------------------------------------------------------------------
 template <typename scalar_t, typename mma_t>
 __device__ __forceinline__ void swa_mma_stage_async(
@@ -299,8 +225,7 @@ __device__ __forceinline__ void swa_mma_stage_async(
         const int seq = rows[it.row];
         const int off = it.row * smem_ld + it.col * SWA_MMA_VEC;
         // A negative row means "pad": cp.async with src_size 0 zero-fills the
-        // destination without touching the source address at all, so there is no
-        // out-of-range read to guard and no branch to diverge on.
+        // destination without reading the source, so no guard or branch is needed.
         const size_t g = SWA_ROW(row_base, row_stride, seq < 0 ? 0 : seq)
                        + it.col * SWA_MMA_VEC;
         swa_cp_async_16(a_dst + off, a_src + g, seq >= 0);
@@ -312,10 +237,6 @@ __device__ __forceinline__ void swa_mma_stage_async(
 // Write a [SWA_MMA_TILE x head_dim] fp32 shared accumulator out to a scalar_t
 // global tensor, vectorised and with all 32 lanes busy. `rows` selects the
 // destination row (negative => skip), `scale_recip` divides each row.
-//
-// The previous version did this under `if (lane < SWA_MMA_TILE)` with a serial
-// head_dim-long loop of 2-byte STG.E.U16 - 16 idle lanes and head_dim stores
-// where head_dim/8 would do.
 template <typename scalar_t>
 __device__ __forceinline__ void swa_mma_writeback(
     const float* __restrict__ src, scalar_t* __restrict__ dst,
@@ -343,9 +264,8 @@ __device__ __forceinline__ void swa_mma_writeback(
 }
 
 // Rescale a [SWA_MMA_TILE x head_dim] fp32 shared accumulator, one factor per
-// row, with all 32 lanes striding the row. Rows whose factor is exactly 1 are
-// skipped: alpha == 1 whenever the running max did not move, which after the
-// first couple of chunks is the common case.
+// row, all 32 lanes striding the row. Rows whose factor is exactly 1 (the running
+// max did not move, the common case) are skipped.
 __device__ __forceinline__ void swa_mma_rescale_rows(
     float* __restrict__ acc, const float* __restrict__ alpha,
     int head_dim, int lane) {
@@ -361,38 +281,13 @@ __device__ __forceinline__ void swa_mma_rescale_rows(
 // ---------------------------------------------------------------------------
 // REGISTER-RESIDENT FORWARD (raw mma.m16n8k16).
 //
-// Same tiling, same enumeration, same numerics as forward_kernel_mma below -
-// but nothing except the K/V tiles ever touches shared memory. See
-// kernel_mma_ptx.cuh for the fragment layouts this depends on.
-//
-// What moved out of shared, and why it could:
-//
-//   S  (scores)        -> 8 floats/lane. Each lane's 4 accumulator registers
-//                         cover 2 rows x 2 cols, so its row is known.
-//   m, l               -> 2 floats/lane each. A row lives in one quad, so the
-//                         row-wise max/sum is swa_quad_max/sum: two shuffles.
-//   alpha rescale      -> a register multiply on 2 of every 4 accumulator regs,
-//                         where the wmma version rewrote 16 x head_dim shared
-//                         floats per chunk.
-//   P (probabilities)  -> swa_acc_to_a_frag: two score tiles ARE one A
-//                         fragment, so it is a register pack.
-//   O (accumulator)    -> OT x 4 floats/lane, accumulated by the mma's own C
-//                         operand. The wmma version could not use C at all: it
-//                         zeroed the fragment, stored to shared, read back and
-//                         added, once per 16-column slice per chunk.
-//   Q fragments        -> loaded ONCE (FA2's Is_Q_in_regs). The wmma version
-//                         re-ran load_matrix_sync over the whole Q tile on
-//                         every key chunk.
-//
-// head_dim is a TEMPLATE parameter here, unlike the wmma kernel: the output
-// accumulator is an array of registers, and an array indexed by anything the
-// compiler cannot see would land in local memory - which is the whole point of
-// moving it out of shared. Only {16,32,64,128} are instantiated; other legal
-// head_dims keep the wmma path.
+// Same tiling, enumeration and numerics as forward_kernel_mma, but only K/V tiles
+// touch shared memory: scores, m/l, P and the output accumulator stay in
+// registers (fragment layouts: kernel_mma_ptx.cuh), and Q fragments are loaded
+// once per tile. head_dim is a TEMPLATE parameter so the accumulator array has
+// static indices; only {16,32,64,128} are instantiated.
 // ---------------------------------------------------------------------------
-// sm_80 for BOTH dtypes: mma.m16n8k16 does not exist on Turing (see the arch
-// notes in kernel_mma_ptx.cuh). So unlike the wmma kernel, this one is not
-// testable on an sm_75 GPU in either precision.
+// sm_80 for BOTH dtypes: mma.m16n8k16 does not exist on Turing.
 template <typename T> struct swa_mma_reg_ok {
     static constexpr bool value =
         (std::is_same<T, c10::Half>::value ||
@@ -401,14 +296,11 @@ template <typename T> struct swa_mma_reg_ok {
 
 // ---------------------------------------------------------------------------
 // LAYOUT PROBE: one warp, one D = A @ B, through the EXACT addressing the real
-// kernels use. A test then compares against a torch matmul.
-//
-// This is the difference between "the ISA table says" and "this card, this
-// ptxas, this addressing actually does". It validates, in one shot:
+// kernels use; a test compares against a torch matmul. Validates:
 //   * the ldmatrix.x4 quadrant addressing for the A operand,
-//   * the non-transposed B addressing, used wherever the shared tile is already
+//   * the non-transposed B addressing, used where the shared tile is already
 //     column-major for the gemm - Ks[key][dim] for Q@K^T, Qs[q][dim] for K@Q^T,
-//   * the ldmatrix.x2.trans addressing, used wherever it is not - V for P@V,
+//   * the ldmatrix.x2.trans addressing, used where it is not - V for P@V,
 //     K for dS@K, Q/dO for dK/dV,
 //   * the C fragment's (row, col) -> register mapping on writeback.
 //
@@ -468,23 +360,9 @@ __global__ void swa_mma_probe_matmul_kernel(
 }
 
 // STAGES 1 = synchronous staging. STAGES 2 = cp.async double buffering, so
-// chunk i+1's copy overlaps chunk i's mma work.
-//
-// SET TO 1 BECAUSE DOUBLE BUFFERING MEASURED SLOWER. On the A6000 it cost
-// 11-28% on the MMA forward at every size, and switching cp.async from .cg to
-// .ca to recover L1 reuse did not help, which
-// rules out cache policy and leaves occupancy:
-//
-//   second buffer -> 7,104 -> 11,904 B/warp  ->  14 -> 8 warps/SM
-//
-// i.e. it gave up 43% of residency to hide a latency that was evidently not the
-// bottleneck. FA2 can afford the same trade because its shared memory is per
-// BLOCK and amortised over 4-8 cooperating warps; ours is per WARP, so a second
-// buffer costs 4-8x more residency than it does there.
-//
-// Worth revisiting AFTER block-cooperative tiling (below)
-// makes K/V block-shared - that frees the memory this needs. The pipeline is
-// left intact and toggled by this one constant rather than deleted.
+// chunk i+1's copy overlaps chunk i's mma work. Set to 1: shared memory here is
+// per warp, so a second buffer costs too much occupancy and measured slower. The
+// pipeline is kept, toggled by this constant.
 #define SWA_MMA_STAGES 1
 
 __host__ __device__ static inline size_t swa_mma_fwd_reg_smem(int head_dim) {
@@ -499,78 +377,22 @@ static inline bool swa_mma_reg_head_dim_ok(int head_dim) {
 }
 
 // ---------------------------------------------------------------------------
-// BLOCK-COOPERATIVE TILING.
-//
-// A block of BW warps covers a BW x 16 query patch: warp w takes coordinate
-// prev0 + w on the SECOND-TO-LAST axis, and all BW warps share ONE staged key
-// box. That is the difference that matters against FA2, whose shared memory is
-// per block amortised over 4-8 cooperating warps while ours was per warp.
+// BLOCK-COOPERATIVE TILING: a block of BW warps covers a BW x 16 query patch
+// (warp w at prev0 + w on the SECOND-TO-LAST axis) and shares ONE staged key box.
 //
 //     waste = (BW + 2r)(16 + 2r) / (2r + 1)^2      <- still no rank in it
 //
-// At r=8: BW=1 -> 1.88 waste / 544 staged keys per warp
-//         BW=4 -> 2.21 waste / 160 staged keys per warp  (3.4x less staging)
-// At r=2 the trade is bad (4.00 -> 6.40), which is why BW is chosen from the
-// radius rather than fixed.
-//
-// BW IS CHOSEN FROM MEASUREMENT, not from the waste formula.
-//
-// The obvious rule - take the largest BW whose extra dilation costs under some
-// fixed percentage - picks BW=2 at r=2, and that MEASURED SLOWER (+1.8% to
-// +9.4% on the forward, against the single-warp kernel). The waste ratios do not separate the
-// cases well either: r=2/BW=2 is 1.20 and r=8/BW=4 is 1.18, nearly identical,
-// yet one loses and the other wins.
-//
-// What actually differs is amortisation. The saving is in staging, and it is
-// spread over the CHUNKS PER TILE: ~7 at r=2 against ~34 at r=8. At r=2 the
-// three __syncthreads per chunk and the per-block setup outweigh a small
-// absolute staging saving; at r=8 they do not. And after the register-resident
-// rewrite, staging simply is not the dominant cost any more, which is why the
-// win at r=8 is ~5% rather than the ~1.5x this looked worth beforehand.
-//
-// ATTRIBUTION NOTE, because the first reading of the data was wrong. Comparing
-// BW=2 against the pre-cooperative single-warp kernel made BW=2 look like a
-// 2-9% LOSS at r=2. That comparison conflates two changes. Measured WITHIN the
-// cooperative kernel (BW=1 vs BW=2, r=2, forward):
-//
-//     seq      196     784    3136   50176
-//     BW=1    5.33    5.83    5.95    6.03
-//     BW=2    5.36    5.80    5.65    5.79
-//
-// BW=2 is equal or better everywhere. What actually costs 5-9% at r=2 is the
-// cooperative rewrite ITSELF - three __syncthreads per chunk where the
-// single-warp kernel needed only __syncwarp - and BW>1 partially pays that back
-// rather than causing it. Never A/B across two builds when one build can do it.
-//
-// So the original formula stands: take the largest BW in {1,2,4} whose extra
-// dilation of the second-to-last axis costs at most 25%,
-// (BW + 2r) / (1 + 2r) <= 1.25, giving r>=8 -> 4, r=2..4 -> 2, r=1 -> 1.
-// Rank 1 has no second-to-last axis and always degenerates to BW=1.
-// MEASURED, every arm in ONE build. `tp` is the query tile's extent
-// on the second-to-last axis (see MULTI-AXIS QUERY TILES); BW dilates the SAME
-// axis, so the two interact and were swept together:
-//
-//   forward ms      BW=1   BW=2   BW=4
-//   r=8 50k  1x16   9.70   7.39   6.76   <- previous default
-//            4x4    7.38   6.24   6.87
-//   r=2 50k  1x16   2.35   2.01   2.06   <- previous default
-//            4x4    1.64   1.71   2.13
-//
-// TP=4 wins at both radii: 1.08x at r=8 (BW=2) and 1.26x at r=2 (BW=1). The
-// optimal BW MOVES with the radius because BW trades staging amortisation
-// against key-box dilation, and with TP=4 the tile is already square so extra
-// dilation costs relatively more.
-//
-// HONEST LIMIT OF THIS RULE: only r=2 and r=8 were measured. The r>=4 threshold
-// is interpolated between them, not fitted. If a radius between 3 and 7 matters,
-// measure it - SWA_MMA_TP and SWA_MMA_BW override both knobs at runtime for
-// exactly that purpose.
+// Larger BW stages fewer keys per warp but dilates the box, so BW depends on the
+// radius and the query tile shape `tp` (see MULTI-AXIS QUERY TILES):
+//   TP=4:  BW = 2 for r >= 4, else 1.
+//   TP=1:  the largest BW in {1,2,4} with (BW + 2r) / (1 + 2r) <= 1.25.
+// Rank 1 always uses BW=1. SWA_MMA_TP and SWA_MMA_BW override at runtime.
 static inline int swa_mma_block_warps(int window_size, int num_spatial_dims,
                                       int tp) {
     if (num_spatial_dims < 2) return 1;   // no second-to-last axis to tile
     if (tp >= 4) return (window_size >= 4) ? 2 : 1;
-    // The old 1x16 rule, kept for TP=1: largest BW in {1,2,4} whose extra
-    // dilation of the second-to-last axis costs at most 25%.
+    // TP=1 rule: largest BW in {1,2,4} whose extra dilation of the
+    // second-to-last axis costs at most 25%.
     const int denom = 1 + 2 * window_size;
     int best = 1;
     for (int bw = 2; bw <= 4; bw <<= 1)
@@ -581,42 +403,14 @@ static inline int swa_mma_block_warps(int window_size, int num_spatial_dims,
 // ---------------------------------------------------------------------------
 // KEYS PER CHUNK, decoupled from the 16-query tile.
 //
-// SWA_MMA_TILE is 16 because nvcuda::wmma fixes M=N=K=16. The REGISTER path does
-// not use wmma: it issues raw mma.m16n8k16 and builds the score matrix as a LOOP
-// over 16x8 n-tiles, so "keys per chunk" is just that loop's trip count and has
-// nothing to do with the query tile height. The two were only ever equal by
-// inheritance.
-//
-// ⛔ MEASURED AND REFUTED AT r=2 (~13%, both arms in ONE build).
-// The r=8 arm measured +2.3%, which is INSIDE the noise band for a single
-// unreplicated pass (bench cv is 1.1-1.9% and the SM clock decays ~10% across a
-// job), so that number supports nothing and an earlier version of this comment
-// over-claimed it as "uniformly slower". Default stays 2 on the r=2 evidence
-// plus the mechanism below. Do NOT re-propose without a new reason.
-//
-// The argument for it was: per chunk the kernel pays three __syncthreads, one
-// staging pass, the quad_max shuffles and a full acc_o alpha rescale (OT*2 FMA
-// per row) against only NKT*KT + OT mma - and a profile showed fwd/dQ/dKV
-// issuing 16/24/32 mma per chunk while taking 6.65 : 7.27 : 9.77 ms, i.e. the
-// kernels with more mma per chunk being MORE efficient per mma.
-//
-// That observation was real but MISATTRIBUTED. dKV's advantage is operand
-// REUSE - it stages K and V once and reuses them across every query chunk - not
-// overhead amortisation. Widening the forward's chunk buys reuse it cannot use,
-// and pays for it twice: occupancy (28 -> 20 warps/SM) and, unforeseen, a much
-// larger partial final chunk at small radius, where a query tile's key box is
-// only (2+2r)(16+2r) = 120 keys at r=2 - 3.75 chunks of 32 against 7.5 of 16.
+// SWA_MMA_TILE is 16 because nvcuda::wmma fixes M=N=K=16. The register path
+// builds the score matrix as a loop over NKT 16x8 n-tiles, so keys per chunk is
+// that loop's trip count. NKT=2 (16 keys) is the default; NKT=4 costs occupancy
+// (more shared memory) and a larger partial final chunk at small radius, and was
+// not faster.
 //
 // NKT MUST BE EVEN: swa_acc_to_a_frag packs two adjacent 16x8 accumulator tiles
 // into one 16x16 A fragment, so P is consumed 16 keys at a time.
-//
-// THE COST IS SHARED MEMORY, and it is the same trade that killed cp.async, so
-// it is measured rather than assumed. At head_dim 64, BW=4:
-//     NKT=2 (16 keys): Qs 9216 + Ks/Vs 4608 + idx 448 = 14,272 B -> 28 warps/SM
-//     NKT=4 (32 keys): Qs 9216 + Ks/Vs 9216 + idx 640 = 19,072 B -> 20 warps/SM
-// cp.async went 14 -> 8 warps/SM (-43%); this is 28 -> 20 (-29%), and it buys a
-// reduction in real work rather than hiding a latency that was not the
-// bottleneck. That is an argument for measuring it, not for believing it.
 // ---------------------------------------------------------------------------
 #define SWA_MMA_KEYS(nkt) (8 * (nkt))
 
@@ -631,11 +425,9 @@ __host__ __device__ static inline size_t swa_mma_fwd_coop_smem(
          + (size_t)2 * sizeof(int);                                          // chunk prev-coord range
 }
 
-// Volumetric variant of the above: DL query-slabs share ONE staged key box,
-// so Qs and qrows scale by DL (one 16-query tile per (warp, depth-slice)) but
-// Ks/Vs do not - that shared staging is the entire point. One more int array
-// (kcdepth) publishes each staged key's coordinate on the newly-dilated axis,
-// alongside the existing kclast/kcprev. See forward_kernel_mma_reg_dl.
+// Volumetric variant: DL query slabs share ONE staged key box, so Qs and qrows
+// scale by DL but Ks/Vs do not. kcdepth holds each staged key's coordinate on
+// the extra dilated axis. See forward_kernel_mma_reg_dl.
 __host__ __device__ static inline size_t swa_mma_fwd_coop_smem_dl(
     int head_dim, int block_warps, int nkt, int dl) {
     const int kc = SWA_MMA_KEYS(nkt);
@@ -646,15 +438,10 @@ __host__ __device__ static inline size_t swa_mma_fwd_coop_smem_dl(
          + (size_t)2 * sizeof(int);                                              // chunk prev-coord range
 }
 
-// Cooperative-BW variant extended to a SECOND axis (rank 4 only): block_warps
-// is already BW_prev*BW0 warps (the caller's problem, not this formula's -
-// same as how BW already folds arbitrary warp counts into the existing
-// swa_mma_fwd_coop_smem above). Qs/qrows are NOT duplicated - every warp
-// still owns exactly one TILE_ELEMS tile, same as swa_mma_fwd_coop_smem -
-// this is the whole point versus the DL formula above: covering a second
-// axis costs smem and warp count, never per-thread registers. One more int
-// array (kcaxis0) and one more range pair (axis0), alongside kclast/kcprev
-// and the existing prev-axis range. See forward_kernel_mma_reg_bw4.
+// Cooperative-BW variant extended to a SECOND axis (rank 4 only): block_warps is
+// already BW_prev*BW0. Each warp still owns one query tile, so covering the second
+// axis costs shared memory and warps, not per-thread registers. kcaxis0 and an
+// axis-0 range pair are added. See forward_kernel_mma_reg_bw4.
 __host__ __device__ static inline size_t swa_mma_fwd_coop_smem_bw4(
     int head_dim, int block_warps, int nkt) {
     const int kc = SWA_MMA_KEYS(nkt);
@@ -666,45 +453,17 @@ __host__ __device__ static inline size_t swa_mma_fwd_coop_smem_bw4(
 }
 
 // ---------------------------------------------------------------------------
-// MULTI-AXIS QUERY TILES (TP x TL, TP*TL = 16). The tile-waste lever.
-//
-// A warp's 16 queries had to be SOME set of 16; they were a 1x16 strip along the
-// last axis purely by inheritance. But the key box a tile needs is the union of
-// its queries' windows, and a long thin tile has a much larger union than a
-// square one. With BW warps stacked on the second-to-last axis:
+// MULTI-AXIS QUERY TILES (TP x TL, TP*TL = 16). A square tile has a much smaller
+// key-box union than a 1x16 strip. With BW warps on the second-to-last axis:
 //
 //     waste = (BW*TP + 2r)(TL + 2r) / (2r+1)^2      <- still no rank in it
 //
-// At r=8 (289 useful keys per query):
-//
-//     tile   BW   block patch   key box   waste   vs today
-//     1x16    4        4x16       20x32    2.21     1.00x   <- today
-//     2x8     1         2x8       18x24    1.49     1.48x
-//     4x4     1         4x4       20x20    1.38     1.60x
-//
-// So a square tile issues 1.6x FEWER q-k pairs for the same output. That is the
-// only lever that reduces pairs ISSUED rather than making each one cheaper -
-// every other change so far (cp.async, cooperative tiling, chunk width) tried
-// the latter and two of the three lost.
-//
-// Note the interaction with BW: the win needs BW SMALL, because BW dilates the
-// same second-to-last axis TP does. 4x4 at BW=4 is 2.21 - exactly today. So TP
-// and BW must be swept together, which is why both are runtime knobs.
-//
-// Rank 1 has no second-to-last axis and must stay at TP=1; the dispatcher
-// enforces it. Everything else is rank-independent: only the last two axes are
-// tiled and all other axes keep the window ranges compute_neighbor_ranges
-// produced, so the mask stays two comparisons at every rank and there is still
-// exactly ONE neighbour enumeration.
+// Rank 1 must stay at TP=1 (the dispatcher enforces it). Only the last two axes
+// are tiled, so the mask stays two comparisons at every rank.
 // ---------------------------------------------------------------------------
-// RANK1..RANK6 fix the neighbour-walk bounds for a known rank. The same
-// helpers remain in use; ptxas can keep their small arrays in registers.
-// At most one of RANK1..RANK6 is ever true for a given dispatch; see
-// resolve_kernel_arm in kernel.cu. RANK1 (added 10-09) mirrors the RANK2
-// pattern - rank 1 has no second-to-last axis, so it is if anything simpler:
-// no prev-axis distinction needed at all. dQ/dKV got their own RANK1
-// specializations the same day (see backward_dq_kernel_mma_reg_perwarp and
-// backward_dkv_kernel_mma_reg below), not deferred.
+// RANK1..RANK6 fix the neighbour-walk bounds for a known rank, so ptxas can keep
+// the walk's small arrays in registers. At most one is true for a given dispatch;
+// see resolve_kernel_arm in kernel_impl.cuh.
 template <typename scalar_t, int HD, int NKT, int TP, bool RANK1 = false, bool RANK2 = false, bool RANK3 = false, bool RANK4 = false, bool RANK5 = false, bool RANK6 = false>
 __global__ void forward_kernel_mma_reg(
     const scalar_t* __restrict__ q_ptr, const scalar_t* __restrict__ k_ptr,
@@ -764,9 +523,8 @@ __global__ void forward_kernel_mma_reg(
     const int prev0   = prev_blk * (BW * TP);  // block's base on the prev axis
     const int wprev0  = prev0 + warp * TP;     // THIS warp's prev base
     const int G_prev_eff = (num_spatial_dims >= 2) ? G_prev : 1;
-    // Warps past the end of the prev axis stay resident and keep hitting the
-    // barriers - they simply own no queries. Returning early would deadlock the
-    // __syncthreads() the staging depends on.
+    // Warps past the end of the prev axis own no queries but must stay resident:
+    // returning early would deadlock the block's __syncthreads().
     const bool warp_active = (num_spatial_dims < 2) ? (warp == 0) : (wprev0 < G_prev);
 
     extern __shared__ char swa_mma_reg_smem[];
@@ -784,17 +542,13 @@ __global__ void forward_kernel_mma_reg(
     // skip in compute() below.
     int* kcrange   = kcprev + KC;
 
-    // bh_base is the ROW index base and is used only for L and D, which stay
-    // in [batch, heads, seq]. q/k/v/output/grad_* are addressed by stride so
-    // the caller's [batch, seq, heads, head_dim] needs no transpose - see
-    // swa_row_base in kernel.cu.
+    // bh_base is the ROW index base, used only for L and D ([batch, heads, seq]).
+    // q/k/v/output/grad_* are addressed by stride (see swa_row_base).
     const size_t bh_base = (size_t)bh * seq_len;
     const size_t row_base = swa_row_base(bh, heads, seq_len, head_dim, head_stride);
-    // SCALE FOLDED INTO LOG2 SPACE, and exp2f used instead of __expf below.
-    // __expf(x) is exp2f(x * log2e), so the library form pays a multiply per
-    // element that folding log2(e) into the constant pays once. FA2 does the
-    // same (softmax_scale_log2 in softmax.h). The running max is therefore held
-    // in log2 units and converted back only when L is written.
+    // Scale folded into log2 space, with exp2f instead of __expf (saves a multiply
+    // per element, as in FlashAttention-2). The running max is held in log2 units
+    // and converted back only when L is written.
     const float scale      = 1.0f / sqrtf((float)HD);
     const float scale_log2 = scale * 1.4426950408889634f;   // scale * log2(e)
 
@@ -819,9 +573,7 @@ __global__ void forward_kernel_mma_reg(
       q_row_base = acc; }
 
     if (lane < SWA_MMA_TILE) {
-        // Row `lane` of the tile is patch cell (lane / TL, lane % TL). TL is a
-        // compile-time power of two, so both fold to shifts; at TP=1 this is
-        // exactly the original 1x16 strip.
+        // Row `lane` of the tile is patch cell (lane / TL, lane % TL).
         const int pofs = lane / TL, lofs = lane % TL;
         const int ql = q_last0 + lofs;
         const int qp = wprev0 + pofs;
@@ -837,9 +589,8 @@ __global__ void forward_kernel_mma_reg(
                                    qrows, row_base, row_stride, HD, LDH, lane);
     __syncthreads();
 
-    // Q -> A fragments, once for the whole key loop.
-    // x4 takes rows 0-7 / 8-15 of the low and high 8-column halves from lane
-    // groups 0-7 / 8-15 / 16-23 / 24-31, which is exactly a0..a7's mapping.
+    // Q -> A fragments, once for the whole key loop (x4 lane groups map exactly
+    // onto a0..a7).
     uint32_t q_frag[KT][4];
     #pragma unroll
     for (int kk = 0; kk < KT; ++kk)
@@ -850,9 +601,8 @@ __global__ void forward_kernel_mma_reg(
     // of every 8-wide tile.
     const int g = lane >> 2, t = lane & 3;
     const int my_row[2] = {g, g + 8};
-    // At rank 1 there is no second-to-last axis; TP is forced to 1 there, so
-    // every row's prev offset is 0 and wprev0 is 0, which makes the second mask
-    // comparison vacuous without branching on rank in the inner loop.
+    // At rank 1 (TP forced to 1) the prev offsets are 0, so the second mask
+    // comparison is vacuous without branching on rank.
 
     float acc_o[OT][4];
     #pragma unroll
@@ -862,25 +612,12 @@ __global__ void forward_kernel_mma_reg(
     float m_st[2] = {-INFINITY, -INFINITY};
     float l_st[2] = {0.0f, 0.0f};
 
-    // ---- the software pipeline -------------------------------------------
-    // `issue(b)` starts chunk b's cp.async; `compute(b, ...)` consumes it. The
-    // walk below issues chunk i+1 BEFORE computing chunk i, so the global load
-    // overlaps the mma work instead of preceding it.
-    // The key box is staged ONCE by the whole block (nthreads, not 32) and then
-    // consumed by every warp. That is the entire point of the cooperative
-    // layout: at r=8, BW=4 this is 3.4x less staging traffic per warp.
-    //
-    // THREE barriers per chunk, and each one is load-bearing with a single
-    // K/V buffer:
-    //   (1) the chunk's row indices were just written by thread 0 - they must be
-    //       visible before any other thread reads them to stage;
-    //   (2) the staged K/V must be visible before any warp runs ldmatrix on it;
-    //   (3) every warp must be DONE reading this chunk's Ks/Vs/kclast/kcprev
-    //       before thread 0 starts overwriting them for the next chunk. Without
-    //       (3) a fast thread 0 races ahead and rewrites the key coordinates
-    //       while a slow warp is still masking against them - a wrong-answer bug
-    //       that would only appear under load.
-    // (3) lives at the end of compute() so it also covers the walk that follows.
+    // The key box is staged ONCE by the whole block, then consumed by every warp.
+    // THREE barriers per chunk, each load-bearing with a single K/V buffer:
+    //   (1) thread 0's row indices visible before anyone stages;
+    //   (2) staged K/V visible before any warp runs ldmatrix;
+    //   (3) every warp done with Ks/Vs/kclast/kcprev before thread 0 overwrites
+    //       them for the next chunk (at the end of compute()).
     auto stage_keys = [&]() {
         __syncthreads();     // (1) indices visible
         swa_mma_stage<scalar_t, mma_t>(k_ptr, Ks, v_ptr, Vs,
@@ -891,24 +628,10 @@ __global__ void forward_kernel_mma_reg(
 
     auto compute = [&](int n_keys, bool masked) {
         // ---- PER-WARP CHUNK SKIP -------------------------------------------
-        // The block's key box is dilated on the second-to-last axis to cover ALL
-        // BW warps, so a chunk can lie entirely outside THIS warp's window while
-        // being needed by a sibling. Computing it anyway is pure waste, and it is
-        // exactly the difference between the block's waste and a single warp's:
-        // at r=8 that is 2.21 (BW=4) or 1.66 (BW=2) against 1.38.
-        //
-        // Skipping is mathematically identical to computing an all-masked chunk:
-        // every v4 would be -INFINITY, so rmax = -inf, m_new = m_old, alpha = 1,
-        // the row sum gains 0 and acc_o is scaled by 1. The kernel's existing
-        // `live` guard already produces exactly that. So this changes no result.
-        //
-        // `active` is WARP-UNIFORM - it depends only on wprev0 - which is what
-        // makes it safe to skip a region containing full-warp __shfl_xor_sync
-        // (swa_quad_max / swa_quad_sum). A per-LANE predicate here would be
-        // undefined behaviour, the same trap documented for isfinite(m_new).
-        //
-        // The barriers are OUTSIDE the branch: a skipping warp must still reach
-        // barrier (3) or the block deadlocks.
+        // A chunk can lie entirely outside THIS warp's window (the box covers all
+        // BW warps); skipping equals computing an all-masked chunk. `active` is
+        // WARP-UNIFORM, so skipping full-warp shuffles is safe. The barriers stay
+        // OUTSIDE the branch, or the block deadlocks.
         bool active = true;
         if (allow_skip && masked && BW > 1 && num_spatial_dims >= 2) {
             const int cp_lo = kcrange[0], cp_hi = kcrange[1];
@@ -916,9 +639,7 @@ __global__ void forward_kernel_mma_reg(
                        cp_lo > wprev0 + TP - 1 + window_size);
         }
         if (active) {
-        // S = Q @ K^T as two 16x8 tiles over the chunk's 16 keys.
-        // B wants (k = dim, n = key) column-major with ld = LDH, which IS
-        // Ks[key][dim] - so a plain ldmatrix, no transpose needed here.
+        // S = Q @ K^T. Ks[key][dim] is already the column-major B operand.
         float s[NKT][4];
         #pragma unroll
         for (int n = 0; n < NKT; ++n) {
@@ -941,9 +662,8 @@ __global__ void forward_kernel_mma_reg(
             const int rr = my_row[h];
             const int q_last = q_last0 + (rr % TL);
             const int q_prev_row = wprev0 + (rr / TL);
-            // warp_active folds in "this warp's prev base is off the grid", so an
-            // out-of-range warp contributes nothing while still running the
-            // barriers in lockstep with its block.
+            // An out-of-range warp contributes nothing but keeps running the
+            // barriers.
             const bool q_valid = warp_active && (q_last < G_last)
                               && (q_prev_row < G_prev_eff);
             // This lane holds 2 columns of each of the NKT tiles, so 2*NKT of
@@ -954,12 +674,10 @@ __global__ void forward_kernel_mma_reg(
                 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
                     const int col = n * 8 + 2 * t + e;
-                    // TWO comparisons now, not one: the block's key box is
-                    // dilated on the last axis AND the second-to-last, so a key
-                    // can be out of window on either. Still exactly two at every
-                    // rank - all other axes are in-window by construction - so
-                    // the inner loop stays rank-independent. At rank 1 kcprev is
-                    // 0 and q_prev is 0, and the second test is vacuous.
+                    // TWO comparisons: the key box is dilated on the last AND the
+                    // second-to-last axis, so a key can be out of window on either.
+                    // All other axes are in-window by construction. At rank 1 both
+                    // kcprev and q_prev are 0 and the second test is vacuous.
                     const int kl = kclast[col];
                     const int kp = kcprev[col];
                     const int dl = q_last - kl;
@@ -974,22 +692,17 @@ __global__ void forward_kernel_mma_reg(
             float rmax = -INFINITY;
             #pragma unroll
             for (int j = 0; j < 2 * NKT; ++j) rmax = fmaxf(rmax, v4[j]);
-            // The quad spans the 4 lanes holding this row's columns WITHIN one
-            // tile; every tile is held by the same quad, so one quad reduction
-            // still covers the whole KC-wide row once the per-lane max above has
-            // folded the tiles together.
+            // Every n-tile of this row is held by the same quad, so one quad
+            // reduction covers the whole KC-wide row.
             rmax = swa_quad_max(rmax);
             const float m_old = m_st[h];
             const float m_new = fmaxf(m_old, rmax);
             // All-masked chunk: leave the state alone rather than scaling the
-            // accumulator by exp(-inf - -inf) = NaN. Same guard as the scalar path.
+            // accumulator by exp(-inf - -inf) = NaN.
             //
             // `live` is uniform within a QUAD but not across the warp, and
-            // swa_quad_sum is a full-warp __shfl_xor_sync. So the reduction is
-            // hoisted OUT of the branch: running it under a warp-divergent
-            // predicate would be undefined behaviour, and the bug it produces
-            // (one quad's row sum silently picking up another's garbage) would
-            // only show up on chunks that are entirely outside the window.
+            // swa_quad_sum is a full-warp __shfl_xor_sync, so the reduction must stay
+            // OUT of the branch (undefined behaviour under a divergent predicate).
             const bool live = isfinite(m_new);
             if (live) {
                 const float alpha = isfinite(m_old) ? exp2f(m_old - m_new) : 0.0f;
@@ -999,13 +712,9 @@ __global__ void forward_kernel_mma_reg(
                     v4[j] = p;
                 }
                 m_st[h] = m_new;
-                // l_st holds this LANE's partial row sum, NOT the row sum.
-                // The cross-lane reduction is deferred to the epilogue: alpha is
-                // quad-uniform (it derives from the quad-reduced max), so
-                // rescaling commutes with summing and one swa_quad_sum at the end
-                // is equivalent to one per chunk. FA2 does the same - the
-                // Is_first path in softmax.h skips the allreduce for this reason.
-                // Saves 2 shuffles per row per chunk.
+                // l_st holds this LANE's partial row sum, NOT the row sum. alpha is
+                // quad-uniform, so rescaling commutes with summing and a single
+                // swa_quad_sum in the epilogue suffices (as in FlashAttention-2).
                 float rsum = 0.0f;
                 #pragma unroll
                 for (int j = 0; j < 2 * NKT; ++j) rsum += v4[j];
@@ -1028,17 +737,13 @@ __global__ void forward_kernel_mma_reg(
             }
         }
 
-        // Two score tiles ARE one A fragment: a register pack. With KC keys
-        // there are KFR = NKT/2 such fragments, each a k=16 slice of the same
-        // accumulation - so the O accumulator is untouched by the widening.
+        // Two score tiles ARE one A fragment: a register pack (KFR = NKT/2 of them).
         #pragma unroll
         for (int f = 0; f < KFR; ++f) {
             uint32_t p_frag[4];
             swa_acc_to_a_frag<scalar_t>(p_frag, s[2 * f], s[2 * f + 1]);
 
-            // O += P @ V. Vs is [key][dim]; the gemm wants (k=key, n=dim)
-            // column-major, so ldmatrix.trans supplies the transpose in flight
-            // instead of us keeping a transposed copy in shared.
+            // O += P @ V; ldmatrix.trans supplies V's transpose.
             #pragma unroll
             for (int o = 0; o < OT; ++o) {
                 uint32_t bv[2];
@@ -1052,9 +757,8 @@ __global__ void forward_kernel_mma_reg(
     };
 
     // ---- drive the chunk loop --------------------------------------------
-    // Every thread of the block runs the walk. It is uniform, so there is no
-    // divergence, and every warp needs the same loop trip count to reach the
-    // same __syncthreads(). Thread 0 publishes the indices.
+    // Every thread runs the loop with a uniform trip count, so every warp reaches
+    // the same __syncthreads(). Thread 0 publishes the indices.
     int filled = 0;
     auto submit = [&](int n, bool masked) {
         stage_keys();        // block-wide staging, with the barriers
@@ -1080,10 +784,8 @@ __global__ void forward_kernel_mma_reg(
         int strides[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))], offsets[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))];
         compute_neighbor_ranges<STATIC_DIMS>(block_coords, spatial_dims, num_spatial_dims,
                                 window_size, ranges, range_starts);
-        // Dilate BOTH of the last two axes: the last to cover the 16-query slab,
-        // the second-to-last to cover the block's BW warps. Every other axis
-        // keeps the shared window the helper produced, which is what keeps the
-        // mask two comparisons at any rank.
+        // Dilate the last two axes (16-query slab, BW warps); every other axis
+        // keeps the helper's window, so the mask is two comparisons at any rank.
         {
             const int lo = max(0, q_last0 - window_size);
             const int hi = min(G_last, q_last0 + TL - 1 + window_size + 1);
@@ -1103,9 +805,7 @@ __global__ void forward_kernel_mma_reg(
             if (tid == 0) {
                 kridx[filled]  = num_registers + seq_key_idx;
                 kclast[filled] = range_starts[last_ax] + off_last;
-                // walk_carry maintains offsets[] for every axis EXCEPT the last
-                // (which lives in the off_last register), so the second-to-last
-                // coordinate is available with no extra bookkeeping.
+                // walk_carry maintains offsets[] for every axis except the last.
                 const int kp = (num_spatial_dims >= 2)
                              ? range_starts[last_ax - 1] + offsets[last_ax - 1] : 0;
                 kcprev[filled] = kp;
@@ -1118,32 +818,20 @@ __global__ void forward_kernel_mma_reg(
             }
             ++filled;
             if (filled == KC) submit(KC, true);
-            // THE WALK RUNS ON THREAD 0 ONLY. Its entire output - seq_key_idx,
-            // off_last, offsets[] - is consumed inside `if (tid == 0)` above, so
-            // the other 127-255 threads of the block were stepping an odometer
-            // whose result they discard, once per KEY, in the innermost loop.
-            // The loop trip count and `filled` stay uniform, so every thread
-            // still reaches the same submit() calls and the same barriers.
-            //
-            // The arrays live in local memory (they are indexed by a runtime
-            // `d`), so this removes real load/store traffic, not just ALU.
-            //
-            // NOTE this pays ONLY in a multi-warp block, where warps 1..BW-1
-            // branch around the walk entirely - a saving of (BW-1)/BW. Do NOT
-            // copy it into the single-warp dQ/dKV kernels: there the guard would
-            // be `lane == 0`, which merely predicates 31 lanes off within one
-            // warp and frees no issue slots at all.
-            // `walk_all` exists only so this can be A/B'd in one build; the
-            // comparison it adds is block-uniform and costs nothing measurable.
+            // The walk runs on thread 0 only: its output is consumed inside
+            // `if (tid == 0)` above, and its arrays live in local memory. The trip
+            // count and `filled` stay uniform, so every thread still reaches the
+            // same submit() calls and barriers. Pays only in a multi-warp block;
+            // in a single-warp kernel it would just predicate lanes off.
+            // `walk_all` makes every thread run the walk.
             if (walk_all || tid == 0) {
                 SWA_WALK_NEXT_RANK(STATIC_DIMS, seq_key_idx, off_last, range_last,
                               ranges, strides, offsets, num_spatial_dims);
             }
         }
         if (filled > 0) {
-            // The pad entries are kridx = -1 and are masked out by `col < n_keys`,
-            // so they must NOT widen kcrange - it is already correct for the
-            // `filled` real keys written above.
+            // Pad entries (kridx = -1) are masked by `col < n_keys` and must not
+            // widen kcrange.
             if (tid == 0)
                 for (int j = filled; j < KC; ++j) {
                     kridx[j] = -1; kclast[j] = -1; kcprev[j] = -1;
@@ -1153,9 +841,8 @@ __global__ void forward_kernel_mma_reg(
     }
 
     // ---- write out ------------------------------------------------------
-    // The deferred cross-lane row-sum reduction. Must be OUTSIDE any divergent
-    // branch (swa_quad_sum is a full-warp shuffle), hence its own loop before
-    // the `qi < 0` early-continue below.
+    // Deferred cross-lane row sum: a full-warp shuffle, so outside any divergent
+    // branch.
     float l_row[2];
     #pragma unroll
     for (int h = 0; h < 2; ++h) l_row[h] = swa_quad_sum(l_st[h]);
@@ -1170,22 +857,17 @@ __global__ void forward_kernel_mma_reg(
         #pragma unroll
         for (int o = 0; o < OT; ++o) {
             // This lane holds two ADJACENT dims, so pack them into one 4-byte
-            // store. 2*t is even and HD is a multiple of 16, so the destination
-            // is 4-byte aligned.
-            //
-            // The pack goes through a union, NOT through `scalar_t pair[2]`
-            // reinterpreted as uint32_t: scalar_t only guarantees 2-byte
-            // alignment, so that reinterpret was undefined behaviour that
-            // happens to work until it doesn't.
+            // store (2*t is even and HD a multiple of 16, so it is aligned).
+            // Pack through a union, NOT by reinterpreting `scalar_t pair[2]`:
+            // scalar_t only guarantees 2-byte alignment.
             union { scalar_t h2[2]; uint32_t u; } pk;
             pk.h2[0] = (scalar_t)(acc_o[o][h * 2 + 0] * inv_l);
             pk.h2[1] = (scalar_t)(acc_o[o][h * 2 + 1] * inv_l);
             *reinterpret_cast<uint32_t*>(out + o * 8 + 2 * t) = pk.u;
         }
         if (t == 0) {   // one writer per (row, stat), as the wmma path had
-            // m_st is in LOG2 units (the scale was folded into scale_log2), but
-            // the backward and test_register_split_kv read L in natural units.
-            // Convert back rather than changing the saved-tensor contract.
+            // m_st is in LOG2 units; L is stored in natural units (the backward
+            // reads it that way).
             acc_t* lp = l_ptr + (bh_base + (size_t)qi) * 2;
             swa_l_store2(lp, (size_t)0, (acc_t)(m_st[h] * 0.6931471805599453f),   // / log2(e)
                          (acc_t)l_row[h]);
@@ -1197,42 +879,15 @@ __global__ void forward_kernel_mma_reg(
 // ===========================================================================
 // VOLUMETRIC FORWARD (rank 3/4 only): a THIRD dilated axis.
 //
-// forward_kernel_mma_reg above dilates exactly two axes - last (TL-wide) and
-// second-to-last (BW*TP-wide) - and stages one key box per CHUNK, shared by
-// every warp in the block. Every axis before those two gets no such sharing:
-// each block sits at ONE fixed coordinate there (see block_coords's decode
-// loop above, `for d = last_ax-2 downto 0`), so neighbouring blocks along
-// that axis independently re-stage overlapping keys. At rank 2 there is no
-// such axis - this is genuinely new territory, not a mirror of the rank-2
-// win, and only exists for RANK3/RANK4.
+// forward_kernel_mma_reg dilates the last two axes; each block sits at one fixed
+// coordinate on every other axis. This kernel also dilates last_ax-2 ("depth") by
+// DL positions: the key box is walked once per chunk and a third per-key
+// coordinate (kcdepth) adds a third mask comparison. At rank 4, axis 0 is not
+// dilated.
 //
-// This kernel dilates ONE MORE axis - last_ax-2, call it "depth" - by DL
-// positions, reusing the TPxTL dilation machinery's own pattern: widen that
-// axis's window range the same way TL/BW*TP widen the other two, walk the
-// resulting (now 3-axis-dilated) box ONCE per chunk, and publish a third
-// per-key coordinate (kcdepth) alongside kclast/kcprev so the mask gains a
-// third comparison. At rank 4, axis 0 (one further out) is NOT also dilated
-// - extending this to two new axes compounds the register cost below
-// multiplicatively for an axis no benchmark yet justifies;
-// flagged as follow-up, not forced.
-//
-// THE COST, same trade as every tile-widening lever in this file (NKT=4,
-// cp.async, BW): each of the DL depth-slices needs its OWN running softmax
-// state (m, l) and output accumulator held SIMULTANEOUSLY for the whole
-// chunk loop, because the shared key stage is read once but consumed DL
-// times. acc_o alone is OT*4 floats per slice (32 at HD=64) - DL=2 roughly
-// doubles live accumulator registers on top of the q_frag/Qs path already
-// has. This is NOT assumed to be a win: the project's own profiling found
-// this kernel stall-limited, not memory-bound, which is exactly the kind of
-// fact that could
-// make "stage less, reuse more" the wrong lever here. It is implemented and
-// measured, same as NKT=4 and cp.async both were before being rejected.
-//
-// Register/dQ/dKV are NOT extended here.
-// This kernel covers forward only; backward keeps the existing RANK3/RANK4
-// (non-volumetric) kernel unconditionally, so a whole-step benchmark against
-// FA2 reflects this kernel's win (if any) plus an UNCHANGED backward, not a
-// fully-volumetric step.
+// Cost: each of the DL depth slices keeps its OWN softmax state and output
+// accumulator for the whole chunk loop, so register use grows with DL.
+// Forward only; the backward uses the non-volumetric kernels.
 // ===========================================================================
 template <typename scalar_t, int HD, int NKT, int TP, int DL,
           bool RANK3 = false, bool RANK4 = false>
@@ -1271,16 +926,15 @@ __global__ void forward_kernel_mma_reg_dl(
     const int tid  = threadIdx.x;
     const int nthreads = blockDim.x;
 
-    // RANK3/RANK4 guarantee num_spatial_dims >= 3, so last_ax-2 ("depth") and
-    // last_ax-1 ("prev") both always exist - no rank-1/rank-2 fallback here.
+    // RANK3/RANK4 guarantee num_spatial_dims >= 3, so "depth" (last_ax-2) and
+    // "prev" (last_ax-1) both exist.
     const int last_ax  = RANK3 ? 2 : 3;
     const int depth_ax = last_ax - 2;
     const int G_last  = spatial_dims[last_ax];
     const int G_prev  = spatial_dims[last_ax - 1];
     const int G_depth = spatial_dims[depth_ax];
 
-    // blockIdx -> (bh, outer, depth block, prev block, last-axis tile). One
-    // more decode stage than forward_kernel_mma_reg, for the new depth tile.
+    // blockIdx -> (bh, outer, depth block, prev block, last-axis tile).
     const int bh = blockIdx.x / blocks_per_bh;
     if (bh >= batch_size * heads) return;
     int rest = blockIdx.x % blocks_per_bh;
@@ -1319,9 +973,8 @@ __global__ void forward_kernel_mma_reg_dl(
     const float scale      = 1.0f / sqrtf((float)HD);
     const float scale_log2 = scale * 1.4426950408889634f;
 
-    // Coordinates of the BLOCK's base query. depth/prev/last are TILE
-    // origins now (depth0/prev0/q_last0), refined per-key during the walk
-    // exactly like prev0/q_last0 already are for forward_kernel_mma_reg.
+    // Coordinates of the BLOCK's base query; depth/prev/last are tile origins
+    // (depth0/prev0/q_last0).
     int block_coords[RANK3 ? 3 : 4];
     { int r_ = outer_idx;
       for (int d = depth_ax - 1; d >= 0; --d) { block_coords[d] = r_ % spatial_dims[d]; r_ /= spatial_dims[d]; }
@@ -1329,10 +982,8 @@ __global__ void forward_kernel_mma_reg_dl(
       block_coords[last_ax - 1]  = prev0;
       block_coords[last_ax]      = q_last0; }
 
-    // Linear index of this WARP's first query at depth-slice 0, plus the
-    // flat stride of the depth axis - slice d's base is q_row_base0 +
-    // d*depth_stride, since every axis after "depth" (prev, last) is fixed
-    // row-major stride for a +1 step on depth.
+    // Linear index of this WARP's first query at depth slice 0; slice d's base is
+    // q_row_base0 + d*depth_stride.
     int q_row_base0 = 0;
     { int acc = 0;
       for (int d = 0; d <= last_ax; ++d) {
@@ -1387,8 +1038,7 @@ __global__ void forward_kernel_mma_reg_dl(
         l_st[d][0] = 0.0f;      l_st[d][1] = 0.0f;
     }
 
-    // Stages the chunk's K/V ONCE, shared by every (warp, depth-slice) - the
-    // whole point of this kernel. Identical to forward_kernel_mma_reg's.
+    // Stages the chunk's K/V ONCE, shared by every (warp, depth slice).
     auto stage_keys = [&]() {
         __syncthreads();
         swa_mma_stage<scalar_t, mma_t>(k_ptr, Ks, v_ptr, Vs,
@@ -1505,16 +1155,9 @@ __global__ void forward_kernel_mma_reg_dl(
     int filled = 0;
     auto submit = [&](int n, bool masked) {
         stage_keys();
-        // compute() reads Ks/Vs/kclast/kcprev/kcdepth/kcrange (block-shared,
-        // read-only, unchanged across d) and writes only to this thread's
-        // OWN acc_o[d]/m_st[d]/l_st[d] (register-private) - no hazard between
-        // d-iterations, so ONE barrier after the whole d-loop (not one per
-        // compute() call) is enough to protect the NEXT chunk's stage_keys()
-        // from overwriting Ks/Vs while a slow warp is still reading them.
-        // Fewer barriers matters more here than in forward_kernel_mma_reg:
-        // this project's own profiling found the kernel stall-limited, not
-        // memory-bound, and a barrier is exactly
-        // the kind of thing that stalls a warp.
+        // compute() only reads block-shared state and writes this thread's own
+        // acc_o[d]/m_st[d]/l_st[d], so ONE barrier after the whole d-loop protects
+        // the next chunk's stage_keys().
         #pragma unroll
         for (int d = 0; d < DL; ++d) compute(n, masked, d);
         __syncthreads();
@@ -1538,9 +1181,8 @@ __global__ void forward_kernel_mma_reg_dl(
         int strides[STATIC_DIMS], offsets[STATIC_DIMS];
         compute_neighbor_ranges<STATIC_DIMS>(block_coords, spatial_dims, num_spatial_dims,
                                 window_size, ranges, range_starts);
-        // Dilate THREE axes now: last (TL), second-to-last (BW*TP), and
-        // depth (DL) - the volumetric tile's new axis. Every axis before
-        // depth keeps the shared window compute_neighbor_ranges produced.
+        // Dilate THREE axes: last (TL), second-to-last (BW*TP), and depth (DL).
+        // Every axis before depth keeps the window compute_neighbor_ranges produced.
         {
             const int lo = max(0, q_last0 - window_size);
             const int hi = min(G_last, q_last0 + TL - 1 + window_size + 1);
@@ -1622,33 +1264,13 @@ __global__ void forward_kernel_mma_reg_dl(
 }
 
 // ===========================================================================
-// COOPERATIVE-BW FORWARD, SECOND AXIS (rank 4 only): forward_kernel_mma_reg
-// already shares one staged key box across BW warps that each own their own
-// TPxTL query tile on the last two axes - that sharing is WARPS, not
-// per-thread register duplication, which is why BW has never shown up as a
-// register-budget problem the way DL does.
+// COOPERATIVE-BW FORWARD, SECOND AXIS (rank 4 only).
 //
-// Rank 4 has an axis forward_kernel_mma_reg_dl's DL tile can never reach:
-// DL only ever dilates last_ax-2, so at rank 4 axis 0 (two axes before
-// "prev") stays fixed per block no matter how large DL gets - see
-// forward_kernel_mma_reg_dl's own banner. This kernel reaches it with the
-// SAME mechanism BW already uses for the prev axis, extended to a second,
-// independent axis: the block's BW_prev*BW0 warps are a 2-D grid, each still
-// owning exactly one TPxTL tile (zero extra registers), sharing ONE staged
-// key box now dilated on THREE axes (last, prev, axis0) instead of two.
-// Axis 1 ("depth", last_ax-2) stays a single exact value per block, same as
-// forward_kernel_mma_reg already treats it today - this kernel does not
-// combine with DL's depth-duplication, by design: composing both tiling
-// mechanisms in one kernel at once would confound which one earned any
-// measured effect.
-//
-// THE COST is smem and warp count, not registers - at BW0=2 with the
-// existing BW_prev=2 (radius>=4, TP=4), block_warps=4 is the SAME total this
-// file already validated as `swa_mma_fwd_coop_smem`'s BW=4 case (~14.3KB,
-// see the MULTI-AXIS QUERY TILES note) - just reached via a 2x2 warp grid
-// instead of 1x4. Register count per thread is therefore expected to match
-// forward_kernel_mma_reg's own baseline (~115-117) exactly - confirmed via
-// cuobjdump before any GPU benchmarking.
+// forward_kernel_mma_reg shares one staged key box across BW warps stacked on the
+// prev axis. This kernel extends that to axis 0: the block's BW_prev*BW0 warps form
+// a 2-D grid, each still owning one TPxTL query tile (no extra registers), sharing
+// one key box dilated on THREE axes (last, prev, axis 0). Axis 1 ("depth") stays a
+// single value per block. Not combined with the DL tile.
 // ===========================================================================
 template <typename scalar_t, int HD, int NKT, int TP, int BW0>
 __global__ void forward_kernel_mma_reg_bw4(
@@ -1679,9 +1301,8 @@ __global__ void forward_kernel_mma_reg_bw4(
     static_assert(NKT >= 2 && NKT % 2 == 0, "NKT must be even");
     constexpr bool allow_skip = true;   // mma_skip is always 1 in production
 
-    // 2-D warp grid: BW0 (axis 0) x BW_prev (prev axis). Every warp still
-    // owns exactly one TPxTL tile - BW0 is compile-time, BW_prev derives
-    // from blockDim.x the same way plain BW already does.
+    // 2-D warp grid: BW0 (axis 0) x BW_prev (prev axis); every warp owns one
+    // TPxTL tile.
     const int BW_prev = blockDim.x / 32 / BW0;
     const int warp = threadIdx.x / 32;
     const int warp_prev  = warp % BW_prev;
@@ -1690,15 +1311,13 @@ __global__ void forward_kernel_mma_reg_bw4(
     const int tid  = threadIdx.x;
     const int nthreads = blockDim.x;
 
-    // Rank 4 only: last_ax=3 (last), last_ax-1=2 (prev, BW_prev-dilated),
-    // last_ax-2=1 ("depth", left exact - NOT dilated by this kernel),
-    // 0 (axis0, NEWLY BW0-dilated). num_spatial_dims is always 4 here.
+    // Rank 4 only: axis 3 = last, 2 = prev (BW_prev-dilated), 1 = "depth" (exact),
+    // 0 = axis0 (BW0-dilated).
     const int last_ax = 3;
     const int G_last  = spatial_dims[3];
     const int G_prev  = spatial_dims[2];
-    // axis 1 ("depth") needs no G1 here: it is never compared against,
-    // only decoded (exact) from blockIdx and placed in block_coords/
-    // q_row_base - its extent only matters for the HOST's grid sizing.
+    // Axis 1 is never compared against, only decoded from blockIdx; its extent
+    // only matters for the host's grid sizing.
     const int G0      = spatial_dims[0];   // axis0, now BW0-dilated
 
     // blockIdx -> (bh, axis1 [exact], axis0 block, prev block, last tile).
@@ -1737,8 +1356,7 @@ __global__ void forward_kernel_mma_reg_bw4(
     const float scale_log2 = scale * 1.4426950408889634f;
 
     // Coordinates of the BLOCK's base query. axis1 is exact (shared by every
-    // warp); axis0/prev/last are TILE origins, refined per-warp/per-lane
-    // exactly like forward_kernel_mma_reg_dl's depth0/prev0/q_last0.
+    // warp); axis0/prev/last are tile origins.
     int block_coords[4];
     block_coords[0] = axis0_0;
     block_coords[1] = axis1_val;
@@ -1795,10 +1413,8 @@ __global__ void forward_kernel_mma_reg_bw4(
     };
 
     auto compute = [&](int n_keys, bool masked) {
-        // Per-warp skip on EITHER dilated axis: a chunk can be entirely out
-        // of this warp's window on the prev axis, on axis0, or both - any
-        // one of them is enough to skip, same mathematical-no-op argument
-        // as forward_kernel_mma_reg's single-axis version.
+        // Per-warp skip on EITHER dilated axis (prev or axis0); same no-op argument
+        // as forward_kernel_mma_reg's version.
         bool active = true;
         if (allow_skip && masked) {
             const int cp_lo = kcrange[0], cp_hi = kcrange[1];
@@ -1835,10 +1451,8 @@ __global__ void forward_kernel_mma_reg_bw4(
                 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
                     const int col = n * 8 + 2 * t + e;
-                    // THREE comparisons: last, prev, and NOW axis0. Axis1
-                    // needs none - every walked key already sits in
-                    // [axis1_val-r, axis1_val+r] by construction, since the
-                    // walk's own window on that axis was never widened.
+                    // THREE comparisons: last, prev, and axis0. Axis 1 needs none:
+                    // its window was never widened.
                     const int kl = kclast[col];
                     const int kp = kcprev[col];
                     const int ka = kcaxis0[col];
@@ -1929,10 +1543,8 @@ __global__ void forward_kernel_mma_reg_bw4(
         int ranges[4], range_starts[4], strides[4], offsets[4];
         compute_neighbor_ranges<STATIC_DIMS>(block_coords, spatial_dims, num_spatial_dims,
                                 window_size, ranges, range_starts);
-        // Dilate THREE axes now: last (TL), prev (BW_prev*TP), and axis0
-        // (BW0) - the new one. Axis1 keeps the single-point window
-        // compute_neighbor_ranges produced, which is exactly why it needs
-        // no mask comparison above.
+        // Dilate THREE axes: last (TL), prev (BW_prev*TP), and axis0 (BW0). Axis 1
+        // keeps its exact window, so it needs no mask comparison.
         {
             const int lo = max(0, q_last0 - window_size);
             const int hi = min(G_last, q_last0 + TL - 1 + window_size + 1);
@@ -2014,16 +1626,7 @@ __global__ void forward_kernel_mma_reg_bw4(
 }
 
 // ===========================================================================
-// REGISTER-RESIDENT BACKWARD (raw mma.m16n8k16).
-//
-// Why this matters more than the forward: fitting the A6000 measurements
-// as `fixed + marginal * keys_per_query` at constant token count
-// gives a MARGINAL cost of 0.349 ms/key for the MMA backward against 0.113 for
-// the MMA forward. The backward is 3x the forward's per-pair cost, so the same
-// restructure is worth about 5x more wall clock here.
-//
-// Both kernels map onto exactly the primitives the forward already uses, and
-// NEITHER needs a shared-memory round trip:
+// REGISTER-RESIDENT BACKWARD (raw mma.m16n8k16), no shared-memory round trip:
 //
 //   dQ pass (rows = queries, cols = keys)
 //     S  = Q  @ K^T   A = Q  (ldmatrix)        B = Ks[key][dim]  (col-major already)
@@ -2036,35 +1639,22 @@ __global__ void forward_kernel_mma_reg_bw4(
 //     dV += P  @ dO   A = P  (C->A reg pack)   B = dO (ldmatrix.trans)
 //     dK += dS @ Q    A = dS (C->A reg pack)   B = Q  (ldmatrix.trans)
 //
-// FlashAttention-2 DOES need shared scratch here (sP/sPt, flash_bwd_kernel.h)
-// because it computes dV as P^T @ dO and there is no register transpose. We
-// avoid it by keeping the dK/dV pass KEY-parallel with keys as the M dimension,
-// so P comes straight out of the score accumulator in A-operand order. That is
-// the one place this kernel is structurally better off than FA2, and it is a
-// consequence of the window symmetry the scalar backward already relies on.
-//
-// The softmax state is indexed differently in the two passes, which is the main
-// thing to keep straight:
-//   dQ   - rows are queries, so (m, l, D) are per ROW: 2 per lane, in registers.
-//   dK/dV- rows are KEYS and columns are queries, so (m, l, D) are per COLUMN.
-//          A lane touches 4 columns, and the chunk's query set changes every
-//          chunk, so they are read per chunk from small shared arrays.
+// dK/dV is KEY-parallel (relies on window symmetry), so P comes straight out of
+// the score accumulator in A-operand order. Softmax state: per ROW (2 per lane,
+// registers) in dQ; per COLUMN in dK/dV, read per chunk from shared arrays.
 // ===========================================================================
 
 // Per-WARP slab for the non-cooperative dQ kernel (BW == 1).
 __host__ __device__ static inline size_t swa_mma_bdq_reg_smem(int head_dim) {
-    // Qs, dOs, Ks, Vs. No Ss/Ts/dQs: all in registers.
-    // SWA_MMA_ROWIDX_BYTES covers qrows + krows + kcoord; the 2-D query tile
-    // adds kcprev, the key coordinate on the second-to-last axis, because a
-    // TPxTL tile's key box is dilated on BOTH of the last two axes and a key can
-    // fall outside the window on either.
+    // Qs, dOs, Ks, Vs (no Ss/Ts/dQs: all in registers). SWA_MMA_ROWIDX_BYTES
+    // covers qrows + krows + kcoord; kcprev is added because a TPxTL tile's key box
+    // is dilated on both of the last two axes.
     return (size_t)(4 * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2
          + SWA_MMA_ROWIDX_BYTES + (size_t)SWA_MMA_TILE * sizeof(int);
 }
 
-// Volumetric variant: Qs/dOs/qrows get DL copies (one depth-slice each);
-// Ks/Vs/krows/kclast/kcprev/kcdepth stay ONE shared stage, same reuse
-// argument as swa_mma_fwd_coop_smem_dl. Per WARP, same as the function above.
+// Volumetric variant: Qs/dOs/qrows get DL copies (one per depth slice);
+// Ks/Vs/krows/kclast/kcprev/kcdepth stay ONE shared stage. Per WARP.
 __host__ __device__ static inline size_t swa_mma_bdq_reg_smem_dl(int head_dim, int dl) {
     return (size_t)(2 * dl * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2   // Qs+dOs per slice
          + (size_t)(2 * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2        // Ks, Vs shared
@@ -2075,25 +1665,17 @@ __host__ __device__ static inline size_t swa_mma_bdq_reg_smem_dl(int head_dim, i
 
 
 __host__ __device__ static inline size_t swa_mma_bdkv_reg_smem(int head_dim) {
-    // Ks, Vs, Qs, dOs + per-column softmax state (m, l, D) for the chunk.
-    // The last term is qcprev: with a 2-D KEY tile the query box is dilated on
-    // both of the last two axes, so a query's second-to-last coordinate has to
-    // be published alongside its last one - same as the forward's kcprev.
+    // Ks, Vs, Qs, dOs + per-column softmax state (m, l, D) for the chunk, plus
+    // qcprev: with a 2-D KEY tile, a query's second-to-last coordinate is published
+    // alongside its last one (as the forward's kcprev).
     return (size_t)(4 * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2
          + (size_t)(3 * SWA_MMA_TILE) * sizeof(float)
          + SWA_MMA_ROWIDX_BYTES + (size_t)SWA_MMA_TILE * sizeof(int);
 }
 
-// Keep the general dQ walk for other ranks; rank 1/2/3 let ptxas scalarize it.
-// No RANK4 here: rank-4 dQ routes to the TPxTL kernel below instead (its
-// dilation logic is rank-independent, so there is no need for a 1x16 arm).
-// RANK1 added 10-09 (rank-1 dQ/dKV walk specialization, mirroring
-// forward_kernel_mma_reg's RANK1): rank 1 has no second-to-last axis, so it
-// always lands in this 1x16 kernel rather than the TPxTL tile, regardless of
-// head_dim - see SWA_LAUNCH_BDQ_REG in kernel.cu. Placed first, ahead of
-// RANK2/RANK3, matching the forward kernel's parameter ordering - this
-// kernel has only two call sites (both literal booleans), so reordering was
-// cheap to thread through safely.
+// dQ with a 1x16 query strip. RANK1/2/3 let ptxas scalarize the walk; ranks 4+
+// use the TPxTL kernel below. Rank 1 (no second-to-last axis) always lands here,
+// at every head_dim (see SWA_LAUNCH_BDQ_REG in kernel_impl.cuh).
 template <typename scalar_t, int HD, bool RANK1 = false, bool RANK2 = false, bool RANK3 = false>
 __global__ void backward_dq_kernel_mma_reg_perwarp(
     const scalar_t* __restrict__ go_ptr,
@@ -2304,24 +1886,13 @@ __global__ void backward_dq_kernel_mma_reg_perwarp(
 }
 
 // ---------------------------------------------------------------------------
-// dQ, register-resident, 2-D TPxTL query tile. Mirrors backward_dkv_kernel_mma_reg's
-// TPxTL tiling (see PREV_MASK below), applied back to dQ's role: here the M-dim
-// tile is QUERIES, and the walked/summed N-dim is KEYS (dKV has it the other
-// way around).
+// dQ, register-resident, 2-D TPxTL query tile (the M-dim tile is QUERIES, the
+// walked N-dim is KEYS; dKV has it the other way around).
 //
-// The plain _perwarp kernel above tiles a 1x16 query STRIP: all 16 queries share
-// one row, so the key box is dilated on the last axis only, giving a
-// (16+2r)/(2r+1) tile-waste ratio. A TPxTL square tile dilates the key box on
-// BOTH of the last two axes instead, shrinking that to
-// (TL+2r)(TP+2r)/(2r+1)^2 - the same win the forward's SWA_MMA_TP already
-// banked (fwd -11.9%) and dKV's own TP banked.
-// Additive: the 1x16 kernel above is untouched, and this is dispatched only
-// when TP > 1 and one of RANK2/RANK4 is selected at the call site - see
-// SWA_LAUNCH_BDQ_REG in kernel.cu. Rank 4 is routed here too, not to the 1x16
-// kernel: the tile's dilation only ever touches the last two axes regardless
-// of total rank, so the same kernel body covers it. RANK3 exists on this
-// template for forward-compatibility but is not currently dispatched here -
-// rank-3 dQ still uses the plain 1x16 walk (see backward_dq_kernel_mma_reg_perwarp).
+// A TPxTL tile dilates the key box on both of the last two axes, reducing tile
+// waste from (16+2r)/(2r+1) to (TL+2r)(TP+2r)/(2r+1)^2. Dispatched when TP > 1
+// (see SWA_LAUNCH_BDQ_REG in kernel_impl.cuh); the dilation only touches the last
+// two axes, so one kernel body covers ranks 2-6.
 // ---------------------------------------------------------------------------
 template <typename scalar_t, int HD, int TP, bool PREV_MASK = (TP > 1), bool RANK2 = false, bool RANK3 = false, bool RANK4 = false,
           bool RANK5 = false, bool RANK6 = false>
@@ -2469,10 +2040,8 @@ __global__ void backward_dq_kernel_mma_reg_tp(
             }
         }
 
-        // dS = P * (dP - D) * scale, in registers. TWO comparisons now, not
-        // one: the key box is dilated on the last axis AND the second-to-last,
-        // so a key can be out of window on either - same reasoning as
-        // backward_dkv_kernel_mma_reg's PREV_MASK.
+        // dS = P * (dP - D) * scale, in registers. TWO mask comparisons: the key
+        // box is dilated on the last AND the second-to-last axis (see PREV_MASK).
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int rr = my_row[h];
@@ -2582,21 +2151,13 @@ __global__ void backward_dq_kernel_mma_reg_tp(
 }
 
 // ===========================================================================
-// VOLUMETRIC dQ (rank 3/4 only): the SAME third-axis dilation as
-// forward_kernel_mma_reg_dl above, applied to dQ's own TPxTL tile.
+// VOLUMETRIC dQ (rank 3/4 only): the third-axis dilation of
+// forward_kernel_mma_reg_dl applied to dQ's TPxTL tile.
 //
-// Structurally simpler to extend than the forward: this kernel is already
-// PER-WARP (no cooperative block-wide staging to preserve), and dQ has no
-// online-softmax rescaling to carry across chunks - L/D are precomputed from
-// the forward's saved stats, so each chunk's contribution is added to
-// acc_dq directly. The only thing DL changes is that Qs/dOs/qrows become
-// DL copies (one 16-query tile per depth-slice, each warp's own) while
-// Ks/Vs/krows/kclast/kcprev/kcdepth stay ONE shared stage per chunk, read
-// by all DL slices - same reuse argument as the forward kernel.
-//
-// Same cost, measured the same way before any GPU benchmarking: see
-// forward_kernel_mma_reg_dl's banner for the register-pressure numbers and
-// the forward-only result this extends.
+// Simpler than the forward: this kernel is per warp, and dQ has no online
+// rescaling (L/D come from the forward), so each chunk adds to acc_dq directly.
+// Qs/dOs/qrows get DL copies (one per depth slice); Ks/Vs/krows/kclast/kcprev/
+// kcdepth stay ONE shared stage per chunk.
 // ===========================================================================
 template <typename scalar_t, int HD, int TP, int DL, bool PREV_MASK = (TP > 1),
           bool RANK3 = false, bool RANK4 = false>
@@ -2895,43 +2456,22 @@ __global__ void backward_dq_kernel_mma_reg_tp_dl(
 // ---------------------------------------------------------------------------
 // dK/dV, register-resident. KEY-parallel: rows are keys, columns are queries.
 //
-// REGISTER BUDGET is what bounds this one. K and V are TILE-resident (staged
-// once, reused by every query chunk), so hoisting their A fragments is worth a
-// lot - but with two accumulators, at head_dim 128 that is
-// k_frag 32 + v_frag 32 + acc_dk 64 + acc_dv 64 = 192 registers before any
-// addressing, which spills. So this kernel is instantiated for head_dim <= 64
-// and 128 keeps the WMMA path. head_dim 64 is what the benchmarks use.
+// Register budget bounds this one: K and V A-fragments are tile-resident, and with
+// two accumulators head_dim 128 needs ~192 registers before addressing and
+// spills. So it is instantiated for head_dim <= 64; 128 keeps the WMMA path.
 // ---------------------------------------------------------------------------
 static inline bool swa_mma_reg_dkv_head_dim_ok(int head_dim) {
     return head_dim == 16 || head_dim == 32 || head_dim == 64;
 }
 
 // PREV_MASK: does the second-to-last-axis window test have to run per element?
-//
-// Only when the KEY tile spans more than one row of that axis. At TP == 1 every
-// row of the tile shares kprev0, and the query box below is opened to exactly
-// [kprev0 - r, kprev0 + r] - the (2r+1) width compute_neighbor_ranges already
-// returns - so every staged query is in-window on that axis and the test is
-// VACUOUS. At TP == 4 the tile spans 4 rows against a (4 + 2r)-wide box and the
-// test is load-bearing. PREV_MASK defaults to (TP > 1), so `if constexpr`
-// removes the comparison and shared read at TP == 1.
-// STORE2: TEMPORARY template axis for job-measurement A/B of the store2()
-// writeback change (10-02 performance cycle). Defaults true (production);
-// every existing call site omits it and gets store2(). Remove this parameter
-// and the STORE2==false branch below once store2 has a kept/rejected
-// verdict - it exists only so the old two-scalar-store path stays
-// reachable, in the SAME binary, for an interleaved same-binary A/B.
-// RANK1 added 10-09 (rank-1 dQ/dKV walk specialization), appended LAST
-// (after STORE2) rather than placed first like the forward/perwarp-dQ
-// kernels' RANK1: this template has three positional call sites
-// (SWA_LAUNCH_BDKV_REG_RANK, SWA_LAUNCH_BDKV_REG_INDEX32_RANK_S2, and the
-// plain TP=1 macro) that already pass INDEX32/RANK2/RANK3/RANK4/STORE2
-// positionally - inserting RANK1 anywhere earlier would silently shift
-// every one of those. Appending last means every existing call site (none
-// of which ever reaches rank 1, since bdkv_tp is forced to 1 upstream for
-// rank 1 and those three call sites are only reached at bdkv_tp==4||8)
-// keeps compiling unchanged via the new default. Only the new rank-1
-// dispatch branch in kernel.cu names RANK1 explicitly.
+// Only when the KEY tile spans more than one row of that axis. At TP == 1 the
+// query box is exactly [kprev0 - r, kprev0 + r], so the test is vacuous and
+// `if constexpr` removes it. At TP > 1 it is load-bearing.
+// STORE2: write grad_k/grad_v pairs with swa_grad_dst::store2 (default) or two
+// scalar stores.
+// RANK1 comes LAST (unlike the other kernels) because existing call sites pass
+// the earlier booleans positionally; inserting it earlier would shift them.
 template <typename scalar_t, int HD, int TP, bool PREV_MASK = (TP > 1),
           bool INDEX32 = false, bool RANK2 = false, bool RANK3 = false, bool RANK4 = false,
           bool STORE2 = true, bool RANK1 = false, bool RANK5 = false, bool RANK6 = false>
@@ -2975,9 +2515,8 @@ __global__ void backward_dkv_kernel_mma_reg(
     mma_t* Vs  = Ks + SWA_MMA_TILE * LDH;
     mma_t* Qs  = Vs + SWA_MMA_TILE * LDH;
     mma_t* dOs = Qs + SWA_MMA_TILE * LDH;
-    // Per-COLUMN softmax state: rows are keys here, so (m, l, D) are indexed by
-    // the query column and change every chunk. A lane touches 4 columns, so they
-    // go through small shared arrays rather than registers.
+    // Per-COLUMN softmax state (columns are queries, changing every chunk), held
+    // in small shared arrays.
     float* qm = reinterpret_cast<float*>(dOs + SWA_MMA_TILE * LDH);
     float* qil = qm + SWA_MMA_TILE;
     float* qd  = qil + SWA_MMA_TILE;
@@ -2986,26 +2525,22 @@ __global__ void backward_dkv_kernel_mma_reg(
     int* qcoord = qrows + SWA_MMA_TILE;   // query coord on the last axis
     int* qcprev = qcoord + SWA_MMA_TILE;  // query coord on the second-to-last
 
-    // Rank two keeps the same neighbour helpers but gives their loop bounds
-    // and stack arrays a constant size, so ptxas can retain the walk in registers.
+    // A known rank gives the neighbour helpers constant loop bounds and array
+    // sizes, so ptxas can keep the walk in registers.
     constexpr int STATIC_DIMS = RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 0)))));
     const int last_ax = RANK1 ? 0 : (RANK2 ? 1 : (RANK3 ? 2 : (RANK4 ? 3 : (RANK5 ? 4 : (RANK6 ? 5 : num_spatial_dims - 1)))));
     const int G_last = spatial_dims[last_ax];
     const int G_prev = (num_spatial_dims >= 2) ? spatial_dims[last_ax - 1] : 1;
-    // KEY tile is TPxTL, mirroring the forward's query tile. This kernel is
-    // KEY-parallel - rows are keys, columns are queries - so the same waste
-    // arithmetic applies with the roles swapped: a 4x4 key patch needs a
-    // (4+2r)x(4+2r) QUERY box instead of a (16+2r)x(2r+1) one.
+    // KEY tile is TPxTL, mirroring the forward's query tile with roles swapped:
+    // a 4x4 key patch needs a (4+2r)x(4+2r) QUERY box.
     const int tile_in_row = tile_id % tiles_per_row;
     const int row         = tile_id / tiles_per_row;
     const int prev_blk    = (num_spatial_dims >= 2) ? (row % prev_blocks) : 0;
     const int outer_idx   = (num_spatial_dims >= 2) ? (row / prev_blocks) : row;
     const int k_last0 = tile_in_row * TL;
     const int kprev0  = prev_blk * TP;
-    // bh_base is the ROW index base and is used only for L and D, which stay
-    // in [batch, heads, seq]. q/k/v/output/grad_* are addressed by stride so
-    // the caller's [batch, seq, heads, head_dim] needs no transpose - see
-    // swa_row_base in kernel.cu.
+    // bh_base is the ROW index base, used only for L and D ([batch, heads, seq]).
+    // q/k/v/output/grad_* are addressed by stride (see swa_row_base).
     const size_t bh_base = (size_t)bh * seq_len;
     const size_t row_base = swa_row_base(bh, heads, seq_len, head_dim, head_stride);
     const float scale      = 1.0f / sqrtf((float)HD);
@@ -3076,9 +2611,7 @@ __global__ void backward_dkv_kernel_mma_reg(
         }
         __syncwarp();
 
-        // S = K @ Q^T and dP = V @ dO^T. Both B operands are [row][dim] in
-        // shared, which is already the column-major (k=dim, n=row) the gemm
-        // wants, so neither needs the transposing ldmatrix.
+        // S = K @ Q^T and dP = V @ dO^T; both B operands are already col-major.
         float s[2][4], dp[2][4];
         #pragma unroll
         for (int n = 0; n < 2; ++n) {
@@ -3110,9 +2643,8 @@ __global__ void backward_dkv_kernel_mma_reg(
                     const int i = h * 2 + e;
                     const int col = n * 8 + 2 * t + e;
                     // The query box is dilated on the last axis always, and on
-                    // the second-to-last only when the key tile spans more than
-                    // one of its rows - see PREV_MASK on the template. `dprev`,
-                    // not `dp` - dp is the dP accumulator here.
+                    // the second-to-last only when PREV_MASK. (`dprev`, not `dp`:
+                    // dp is the dP accumulator here.)
                     const int ql = qcoord[col];
                     const int dl = ql - kl;
                     bool in_win = (ql >= 0) && (dl < 0 ? -dl : dl) <= window_size;
@@ -3131,8 +2663,7 @@ __global__ void backward_dkv_kernel_mma_reg(
         }
 
         // dV += P @ dO and dK += dS @ Q. Both A operands come straight out of
-        // the score accumulators as a register pack - no shared round trip,
-        // which is what FA2 needs sP/sPt for.
+        // the score accumulators as a register pack, no shared round trip.
         uint32_t p_frag[4], ds_frag[4];
         swa_acc_to_a_frag<scalar_t>(p_frag,  s[0],  s[1]);
         swa_acc_to_a_frag<scalar_t>(ds_frag, dp[0], dp[1]);
@@ -3202,13 +2733,9 @@ __global__ void backward_dkv_kernel_mma_reg(
         }
     }
 
-    // grad_k/grad_v are acc_t (fp32): 2 consecutive floats per lane, written
-    // with store2() as one aligned transaction - nvcc does NOT merge two
-    // adjacent store() calls into one wider store by itself (confirmed with
-    // cuobjdump -sass; see store2's comment in kernel.cu). Every key belongs
-    // to exactly one tile, so these are plain writes - no atomics, which is
-    // what lets the scalar backward stay deterministic and is a genuine
-    // advantage over FA2's atomicAdd-into-fp32-scratch dQ path.
+    // grad_k/grad_v: 2 consecutive values per lane, written with store2() as one
+    // aligned transaction. Every key belongs to exactly one tile, so these are
+    // plain writes, no atomics (deterministic).
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
         const int ki = krows[my_row[h]];
@@ -3221,7 +2748,7 @@ __global__ void backward_dkv_kernel_mma_reg(
                 grad_k_dst.store2(krow + d0, acc_dk[o][h * 2 + 0], acc_dk[o][h * 2 + 1]);
                 grad_v_dst.store2(krow + d0, acc_dv[o][h * 2 + 0], acc_dv[o][h * 2 + 1]);
             } else {
-                // Pre-store2 path, kept only for the A/B above.
+                // Two scalar stores (STORE2 == false).
                 grad_k_dst.store(krow + d0,     acc_dk[o][h * 2 + 0]);
                 grad_k_dst.store(krow + d0 + 1, acc_dk[o][h * 2 + 1]);
                 grad_v_dst.store(krow + d0,     acc_dv[o][h * 2 + 0]);
@@ -3233,24 +2760,12 @@ __global__ void backward_dkv_kernel_mma_reg(
 }
 
 // ---------------------------------------------------------------------------
-// Forward (WMMA). Kept as the fallback for head_dims the register kernel is not
-// instantiated for, and as the A/B reference for it.
-//
-// One WARP per query tile. blockDim.x == 32 * warps_per_block.
-//
-// Shared memory, all dynamic (sizes depend on head_dim) - see swa_mma_fwd_smem:
-//   Qs [16 x hd]  half     the query tile
-//   Ks [16 x hd]  half     current key chunk
-//   Vs [16 x hd]  half     current value chunk
-//   Ss [16 x 16]  float    scores, staged so the row-wise softmax is plain code
-//   Os [16 x hd]  float    output accumulator, rescaled in place per chunk
-//   ms/ls/as [16] float    online-softmax state + per-row rescale factor
-//   krows/klast [16] int   the chunk's key sequence indices and last-axis coords
-//
-// The accumulator lives in SHARED rather than in a WMMA fragment because the
-// fragment's element->row mapping is opaque under nvcuda::wmma, and the online
-// softmax has to rescale per ROW between chunks. That is the remaining
-// structural cost of this kernel - see "What still costs" at the bottom.
+// Forward (WMMA), the fallback for head_dims the register kernel is not
+// instantiated for. One WARP per query tile; blockDim.x == 32 * warps_per_block.
+// Shared memory per warp (see swa_mma_fwd_smem): Qs/Ks/Vs half tiles, Ss scores,
+// Os output accumulator, ms/ls/as softmax state, and the chunk's key indices.
+// The accumulator lives in shared because WMMA's fragment layout is opaque and
+// the online softmax rescales per ROW between chunks.
 // ---------------------------------------------------------------------------
 template <typename scalar_t>
 __global__ void forward_kernel_mma(
@@ -3291,24 +2806,21 @@ __global__ void forward_kernel_mma(
     float* ls = ms + SWA_MMA_TILE;
     float* as = ls + SWA_MMA_TILE;   // per-row softmax rescale factor
     // [qrows 16][krows 16][kcoord 16]. All three are warp-uniform and indexed by
-    // a runtime row, so they live in shared; a per-thread int[16] would be put
-    // in local memory the moment its address is taken (PERFORMANCE_NOTES 4).
+    // a runtime row, so they live in shared (a per-thread int[16] would go to
+    // local memory).
     int* qrows  = reinterpret_cast<int*>(as + SWA_MMA_TILE);
     int* krows  = qrows + SWA_MMA_TILE;
     int* kcoord = krows + SWA_MMA_TILE;
 
-    // ---- decode the tile -------------------------------------------------
-    // tile_id -> (row, tile_in_row); `row` indexes the product of all axes but
-    // the last, `tile_in_row` the 16-query slab along the last axis.
+    // ---- decode the tile: tile_id -> (row over all axes but the last,
+    // 16-query slab on the last axis) ----
     const int last_ax = num_spatial_dims - 1;
     const int G_last = spatial_dims[last_ax];
     const int row = tile_id / tiles_per_row;
     const int tile_in_row = tile_id % tiles_per_row;
     const int q_last0 = tile_in_row * SWA_MMA_TILE;
-    // bh_base is the ROW index base and is used only for L and D, which stay
-    // in [batch, heads, seq]. q/k/v/output/grad_* are addressed by stride so
-    // the caller's [batch, seq, heads, head_dim] needs no transpose - see
-    // swa_row_base in kernel.cu.
+    // bh_base is the ROW index base, used only for L and D ([batch, heads, seq]).
+    // q/k/v/output/grad_* are addressed by stride (see swa_row_base).
     const size_t bh_base = (size_t)bh * seq_len;
     const size_t row_base = swa_row_base(bh, heads, seq_len, head_dim, head_stride);
 
@@ -3345,7 +2857,7 @@ __global__ void forward_kernel_mma(
 
     // One chunk of up to 16 keys. krows[] holds their sequence indices (-1 =>
     // padding row, zero-filled and masked everywhere), kcoord[] their last-axis
-    // coordinates. Both are SHARED and warp-uniform: see mistake (2) above.
+    // coordinates. Both are SHARED and warp-uniform (see the staging rules above).
     auto process_chunk = [&](int n_keys, bool masked) {
         __syncwarp();   // krows/kcoord were written by lane 0 in the walk
         swa_mma_stage<scalar_t, mma_t>(k_ptr, Ks, v_ptr, Vs,
@@ -3400,18 +2912,14 @@ __global__ void forward_kernel_mma(
             as[lane] = alpha;
         }
         __syncwarp();
-        // Rescale with ALL 32 lanes striding the row. Doing this inside the
-        // `lane < 16` branch above left half the warp idle running a
-        // head_dim-long serial loop, which measured 6-10x slower than the
-        // scalar kernel it was meant to beat.
+        // Rescale with ALL 32 lanes striding the row, not inside the `lane < 16`
+        // branch above.
         swa_mma_rescale_rows(Os, as, head_dim, lane);
         __syncwarp();
 
         // P is now in Ss as fp32 probabilities; narrow it for the second GEMM.
         // Reuse Ks as scratch (its contents are dead once S is computed).
-        // Ps is DENSE (ld 16): it feeds load_matrix_sync as an A-operand and is
-        // never touched by the row-wise softmax, so it gains nothing from the
-        // SWA_MMA_LDS padding and a dense 16x16 costs one fewer multiply here.
+        // Ps is DENSE (ld 16): it is only read by load_matrix_sync.
         mma_t* Ps = Ks;
         for (int i = lane; i < SWA_MMA_TILE * SWA_MMA_TILE; i += 32)
             Ps[i] = swa_mma_cvt(Ss[(i / SWA_MMA_TILE) * SWA_MMA_LDS + (i % SWA_MMA_TILE)],
@@ -3448,9 +2956,8 @@ __global__ void forward_kernel_mma(
         int ranges[8], range_starts[8], strides[8], offsets[8];
         compute_neighbor_ranges(query_coords, spatial_dims, num_spatial_dims,
                                 window_size, ranges, range_starts);
-        // Widen the LAST axis to cover all 16 queries of the tile. Every other
-        // axis keeps the shared window the helper produced - that is exactly
-        // what makes the mask 1-D.
+        // Widen only the LAST axis to cover the tile; that is what makes the
+        // mask 1-D.
         {
             const int lo = max(0, q_last0 - window_size);
             const int hi = min(G_last, q_last0 + SWA_MMA_TILE - 1 + window_size + 1);
@@ -3489,9 +2996,8 @@ __global__ void forward_kernel_mma(
     }
 
     // ---- write out --------------------------------------------------------
-    // Rows whose softmax denominator is zero (or whose max never became finite)
-    // must emit zeros, not NaN; fold that into the per-row reciprocal so the
-    // vectorised writeback stays branch-free.
+    // Zero denominator or non-finite max -> zeros, not NaN (folded into the
+    // per-row reciprocal so the writeback stays branch-free).
     if (lane < SWA_MMA_TILE) {
         const float l_i = ls[lane];
         const bool degenerate = (l_i == 0.0f) || !isfinite(ms[lane]);
@@ -3507,16 +3013,11 @@ __global__ void forward_kernel_mma(
 }
 
 // ---------------------------------------------------------------------------
-// Backward, dQ. Same tiling as the forward: 16 queries along the last axis, so
-// the mask is again |q_last - k_last| <= r and nothing depends on rank.
-//
-// Three GEMMs per key chunk, all MMA:
+// Backward, dQ (WMMA). Same tiling as the forward. Per key chunk:
 //     S  = Q  @ K^T        -> P = exp(S*scale - m) / l
 //     dP = dO @ V^T
 //     dQ += dS @ K         where dS = P * (dP - D) * scale
-//
-// P is recomputed from L rather than stored, exactly as the scalar backward
-// does - storing it would cost O(seq_len * window) memory.
+// P is recomputed from L rather than stored.
 // ---------------------------------------------------------------------------
 template <typename scalar_t>
 __global__ void backward_dq_kernel_mma(
@@ -3566,10 +3067,8 @@ __global__ void backward_dq_kernel_mma(
     const int tile_in_row = tile_id % tiles_per_row;
     const int q_last0 = tile_in_row * SWA_MMA_TILE;
     const float scale = 1.0f / sqrtf((float)head_dim);
-    // bh_base is the ROW index base and is used only for L and D, which stay
-    // in [batch, heads, seq]. q/k/v/output/grad_* are addressed by stride so
-    // the caller's [batch, seq, heads, head_dim] needs no transpose - see
-    // swa_row_base in kernel.cu.
+    // bh_base is the ROW index base, used only for L and D ([batch, heads, seq]).
+    // q/k/v/output/grad_* are addressed by stride (see swa_row_base).
     const size_t bh_base = (size_t)bh * seq_len;
     const size_t row_base = swa_row_base(bh, heads, seq_len, head_dim, head_stride);
 
@@ -3702,20 +3201,13 @@ __global__ void backward_dq_kernel_mma(
 }
 
 // ---------------------------------------------------------------------------
-// Backward, dK/dV. KEY-parallel, using the same symmetry the scalar backward
-// relies on: the set of queries attending key j is compute_neighbor_ranges
-// called with KEY coordinates. Tiling 16 keys along the last axis makes the
-// attending-query union a box dilated by 2r on that axis only - the mirror of
-// the forward - so the mask is again |q_last - k_last| <= r.
-//
-// Per query chunk, four MMA GEMMs:
+// Backward, dK/dV (WMMA). KEY-parallel via the window symmetry; 16 keys along the
+// last axis, so the mask is again |q_last - k_last| <= r. Per query chunk:
 //     S  = K @ Q^T   -> P = exp(S*scale - m[q]) / l[q]
 //     dV += P  @ dO
 //     dP = V @ dO^T
 //     dK += dS @ Q   where dS = P * (dP - D[q]) * scale
-//
-// Every key is owned by exactly one tile, so the stores are plain writes: no
-// atomics, matching the scalar backward's guarantee.
+// Every key is owned by exactly one tile: plain stores, no atomics.
 // ---------------------------------------------------------------------------
 template <typename scalar_t>
 __global__ void backward_dkv_kernel_mma(
@@ -3746,9 +3238,8 @@ __global__ void backward_dkv_kernel_mma(
     if (bh >= batch_size * heads) return;
 
     extern __shared__ char swa_bdkv_smem[];
-    // Ss (P) and Ts (dS) must BOTH stay live across the two GEMMs below, so the
-    // narrowed operand and the GEMM result each get their own scratch rather
-    // than aliasing one onto the other.
+    // Ss (P) and Ts (dS) both stay live across the two GEMMs, so each gets its
+    // own scratch.
     const int ldh = SWA_MMA_LDH(head_dim);
     char* base = swa_bdkv_smem + (size_t)warp_in_block * swa_mma_bdkv_smem(head_dim);
     mma_t* Ks  = reinterpret_cast<mma_t*>(base);
@@ -3774,10 +3265,8 @@ __global__ void backward_dkv_kernel_mma(
     const int tile_in_row = tile_id % tiles_per_row;
     const int k_last0 = tile_in_row * SWA_MMA_TILE;
     const float scale = 1.0f / sqrtf((float)head_dim);
-    // bh_base is the ROW index base and is used only for L and D, which stay
-    // in [batch, heads, seq]. q/k/v/output/grad_* are addressed by stride so
-    // the caller's [batch, seq, heads, head_dim] needs no transpose - see
-    // swa_row_base in kernel.cu.
+    // bh_base is the ROW index base, used only for L and D ([batch, heads, seq]).
+    // q/k/v/output/grad_* are addressed by stride (see swa_row_base).
     const size_t bh_base = (size_t)bh * seq_len;
     const size_t row_base = swa_row_base(bh, heads, seq_len, head_dim, head_stride);
 
@@ -3931,35 +3420,3 @@ __global__ void backward_dkv_kernel_mma(
     }
   }
 }
-
-// ---------------------------------------------------------------------------
-// WHAT STILL COSTS (measured on an A6000, and not yet
-// addressed by the staging work above).
-//
-// Normalising the measured forward time by q-k pairs ACTUALLY ISSUED (not just
-// the useful ones) gives 145-151 us per million pairs for this kernel against
-// 156-173 for forward_kernel_grouped. Per pair processed, the tensor-core path
-// and the scalar path cost the SAME. The whole ~4x forward loss at r=2 is the
-// 4.4x tile waste; the tensor cores buy nothing, because ~1% of the issued
-// instructions are HMMA.
-//
-// The structural reason is this file's choice of nvcuda::wmma. Because the
-// accumulator fragment's element->row mapping is opaque under wmma, every chunk
-// round-trips S, P and O through shared memory:
-//
-//     store_matrix_sync(Ss) -> row softmax in shared -> narrow to Ps in shared
-//     -> mma -> store_matrix_sync -> read back -> accumulate into Os in shared
-//
-// FlashAttention-2 does none of that. Its accumulator, row max, row sum and P
-// all live in REGISTERS for the whole K loop; shared memory holds only the K/V
-// tiles. It can do that because mma.m16n8k16's f32 accumulator layout IS
-// specified by the PTX ISA (each lane holds 2 rows x 2 cols; the four lanes of
-// a quad span a row), so the row-wise max/sum is __shfl_xor_sync at offsets 2
-// and 1 - FA2 spells this Allreduce<4> - and the alpha rescale is a plain
-// register multiply.
-//
-// Moving to raw mma.m16n8k16 is therefore the change that would make this
-// kernel worth its tile waste. It is an architecture change, not a cleanup, and
-// is deliberately NOT bundled with the staging fixes above so the two can be
-// measured apart.
-// ---------------------------------------------------------------------------

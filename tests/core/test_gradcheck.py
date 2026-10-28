@@ -1,7 +1,7 @@
 import torch
 import pytest
 from torch.autograd import gradcheck
-from sliding_window_attention.attention import SlidingWindowAttentionCudaFunction
+from sliding_window_attention.attention import sliding_window_attention_flat
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_gradcheck_cuda_function():
@@ -21,7 +21,7 @@ def test_gradcheck_cuda_function():
 
     # Test gradcheck on the CUDA function with backward mode AD
     test = gradcheck(
-        SlidingWindowAttentionCudaFunction.apply,
+        sliding_window_attention_flat,
         (q, k, v, heads, window_size, num_registers, []),  # Empty list for 1D case
         eps=1e-5,
         atol=1e-3,
@@ -50,7 +50,7 @@ def test_backward_pass_explicit():
     v = torch.randn(batch_size, seq_len, embed_dim, dtype=torch.double, device=device, requires_grad=True)
 
     # Forward pass
-    output = SlidingWindowAttentionCudaFunction.apply(q, k, v, heads, window_size, num_registers, [])
+    output = sliding_window_attention_flat(q, k, v, heads, window_size, num_registers, [])
 
     # Backward pass
     loss = output.sum()

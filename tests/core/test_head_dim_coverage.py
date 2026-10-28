@@ -1,32 +1,23 @@
 """head_dim coverage across every dispatch branch, forward and backward.
 
-WHY THIS EXISTS. Both dispatchers in kernel.cu branch on head_dim to pick a
-compile-time template instantiation, and the forward dispatcher additionally
-chooses between two entirely different kernels:
+Both dispatchers branch on head_dim to pick a compile-time instantiation, and the
+forward chooses between two kernels:
 
   * `forward_kernel_grouped<scalar_t, PER_LANE>` when head_dim is
-    SWA_FWD_GROUP (8) times a power of two - i.e. head_dim in
-    {8, 16, 32, 64, 128, 256}. A group of 8 lanes cooperates on one query and
-    the score is combined with a warp shuffle.
+    SWA_FWD_GROUP (8) times a power of two, i.e. {8, 16, 32, 64, 128, 256}. A group
+    of 8 lanes cooperates on one query and the score is combined by warp shuffle.
   * `forward_kernel_fused<scalar_t, MAX_HEAD_DIM>` (one thread per query) for
-    everything else - head_dim < 8, odd sizes, and multiples of 8 whose
-    per-lane slice is not a power of two (24, 40, ...).
+    everything else: head_dim < 8, odd sizes, and multiples of 8 whose per-lane
+    slice is not a power of two (24, 40, ...).
 
-Until this file was added, the entire core suite ran at embed_dim <= 16 with
-2-4 heads, so **head_dim never exceeded 8**. Every MAX_HEAD_DIM branch above 8
-was unexercised - including head_dim=32 (e.g. dim=256 / heads=8), the most
-common configuration in practice. A bug in the branch we benchmark and ship would not have been
-caught by any test.
-
-Tensors here are deliberately tiny (a 4x4 grid, batch 2); the point is branch
-coverage, not scale. Everything runs in float64 against the shared dense
-reference so the comparison can be tight.
+Tensors are tiny (a 4x4 grid, batch 2); the point is branch coverage, not scale.
+Everything runs in float64 against the shared dense reference.
 """
 
 import pytest
 import torch
 
-from sliding_window_attention.attention import SlidingWindowAttentionCudaFunction
+from sliding_window_attention.attention import sliding_window_attention_flat
 from sliding_window_attention.reference import build_nd_window_mask
 
 pytestmark = pytest.mark.skipif(
@@ -77,7 +68,7 @@ def _run(head_dim):
     qq = q.detach().clone().requires_grad_(True)
     kk = k.detach().clone().requires_grad_(True)
     vv = v.detach().clone().requires_grad_(True)
-    out = SlidingWindowAttentionCudaFunction.apply(
+    out = sliding_window_attention_flat(
         qq, kk, vv, HEADS, WINDOW, NUM_REGISTERS, list(SPATIAL)
     )
     out.backward(grad_out)
@@ -130,7 +121,7 @@ def test_grouped_kernel_reduced_precision(head_dim, dtype):
     ref = torch.matmul(torch.softmax(scores.masked_fill(mask, float("-inf")), dim=-1), split(v))
     ref = ref.transpose(1, 2).reshape(BATCH, total_len, embed_dim)
 
-    out = SlidingWindowAttentionCudaFunction.apply(
+    out = sliding_window_attention_flat(
         q, k, v, HEADS, WINDOW, NUM_REGISTERS, list(SPATIAL)
     )
 
