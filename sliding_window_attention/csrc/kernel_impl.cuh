@@ -4,6 +4,32 @@
 // instantiation units (kernel_{fwd,bwd}_{f32,f64,f16,bf16}.cu) and by kernel.cu, which
 // holds the runtime dtype dispatch. Split this way so the heavy fp16/bf16 tensor-core
 // instantiations compile in parallel instead of in one translation unit.
+//
+// MAP (in file order):
+//   window geometry      compute_neighbor_ranges (the ONE neighbour-set definition;
+//                        dK/dV reuse it on key coordinates via window symmetry),
+//                        walk_begin / SWA_WALK_NEXT, resolve_kernel_arm (rank 1-6
+//                        compile-time walk, 7/8 generic)
+//   scalar forward       forward_kernel_fused (thread per query, any head_dim <= 256),
+//                        forward_kernel_grouped (GROUP lanes per query, head_dim a
+//                        power of two 8..256)
+//   register queries     forward_kernel_registers_split + merge_register_splits_kernel
+//                        (split-KV over all keys, exact log-sum-exp merge)
+//   swa_forward_typed    path choice, then launch: tensor cores (kernel_mma.cuh,
+//                        see swa_use_mma) > grouped > thread-per-query; register
+//                        queries take the split kernels (the thread-per-query
+//                        kernel handles them itself)
+//   scalar backward      backward_dot_do_o_kernel (D = rowsum(dO*O)),
+//                        backward_dq_kernel(_grouped), backward_dkv_kernel(_grouped)
+//   register-token grads backward_dq_registers_split_kernel + merge_register_dq_kernel,
+//                        backward_dkv_registers_kernel(_grouped), merge_register_dkv_kernel
+//                        (sums the fused partials)
+//   swa_backward_typed   same path choice as the forward (the two must agree), plus
+//                        the register-gradient fusions into the tensor-core dQ / dK/dV
+//                        kernels (fuse_reg_dkv, fuse_reg_dq)
+// fp32/fp64 inputs always take the scalar kernels; they serve as correctness
+// references and are not tuned.
+//
 // Slim per-operator ATen headers instead of <torch/extension.h>: this file is compiled
 // by many units, once per GPU architecture, and the full torch headers dominate parse time.
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
@@ -13,7 +39,6 @@
 #include <ATen/ops/zeros.h>
 #include <cstdlib>
 #include <string>
-#include <algorithm>
 #include <cuda_runtime.h>
 #include <vector>
 #include <cuda_fp16.h>
@@ -114,27 +139,31 @@ __device__ inline void atomicAdd_bf16(__nv_bfloat16* address, __nv_bfloat16 val)
     } while (assumed != old);
 }
 
+// Forward keys per chunk = 8 * SWA_FWD_NKT, for the register forward kernel (used by
+// its smem sizing and its launch). Must be even; 2 is the only measured-best value.
+#ifndef SWA_FWD_NKT
+#define SWA_FWD_NKT 2
+#endif
+
 // ============================================================================
 // Kernel arm selection: names the consequence of num_spatial_dims for dispatch, so
 // forward and backward derive it the same way and cannot disagree. Each launch macro
-// (forward, dQ, dKV) additionally keeps its own head_dim/TP eligibility guard.
+// (forward, dQ, dKV) additionally keeps its own head_dim eligibility guard.
 //
 // Numeric values are pinned (not just declaration order); a collision would
 // silently misroute dispatch.
 //
-// Ranks 1-5 use the STATIC_DIMS specializations in kernel_mma.cuh. Rank 6 has one
-// (kRank6) but it is slower than the generic walk, so it is not dispatched to;
-// ranks 6 and 7/8 take kGeneric.
+// Ranks 1-6 use the STATIC_DIMS specializations in kernel_mma.cuh; ranks 7/8 take
+// kGeneric.
 enum class SwaKernelArm {
-    kGeneric = 0,  // unspecialized N-D neighbor walk: ranks 6, 7/8.
+    kGeneric = 0,  // unspecialized N-D neighbor walk: ranks 7/8.
     kRank2 = 1,    // kernel_mma.cuh STATIC_DIMS=2 walk.
     kRank3 = 2,    // kernel_mma.cuh STATIC_DIMS=3 walk.
     kRank4 = 3,    // kernel_mma.cuh STATIC_DIMS=4 walk.
     kRank1 = 4,    // kernel_mma.cuh STATIC_DIMS=1 walk. 1D sequences
                    // (spatial_dims=None) resolve to num_spatial_dims=1.
     kRank5 = 5,    // kernel_mma.cuh STATIC_DIMS=5 walk.
-    kRank6 = 6,    // kernel_mma.cuh STATIC_DIMS=6 walk. Correct but slower than
-                   // kGeneric; not returned by resolve_kernel_arm().
+    kRank6 = 6,    // kernel_mma.cuh STATIC_DIMS=6 walk.
 };
 
 __host__ __device__ inline SwaKernelArm resolve_kernel_arm(int num_spatial_dims) {
@@ -143,7 +172,7 @@ __host__ __device__ inline SwaKernelArm resolve_kernel_arm(int num_spatial_dims)
     if (num_spatial_dims == 3) return SwaKernelArm::kRank3;
     if (num_spatial_dims == 4) return SwaKernelArm::kRank4;
     if (num_spatial_dims == 5) return SwaKernelArm::kRank5;
-    // num_spatial_dims == 6 falls through to kGeneric (see SwaKernelArm).
+    if (num_spatial_dims == 6) return SwaKernelArm::kRank6;
     return SwaKernelArm::kGeneric;
 }
 
@@ -156,16 +185,6 @@ __device__ inline void linear_to_coords(int linear_idx, const int* dims, int num
         coords[i] = linear_idx % dims[i];
         linear_idx /= dims[i];
     }
-}
-
-__device__ inline int coords_to_linear(const int* coords, const int* dims, int num_dims) {
-    int linear_idx = 0;
-    int multiplier = 1;
-    for (int i = num_dims - 1; i >= 0; i--) {
-        linear_idx += coords[i] * multiplier;
-        multiplier *= dims[i];
-    }
-    return linear_idx;
 }
 
 // ============================================================================
@@ -646,29 +665,31 @@ static inline bool swa_use_grouped(int head_dim) {
 // minimum arch the kernel bodies compile away, so a launch there would silently
 // write nothing. ldmatrix is sm_75; mma.m16n8k16 is sm_80.
 // ---------------------------------------------------------------------------
-static inline bool swa_device_supports_mma_reg(bool need_bf16);
+// Current device's compute capability x100 (e.g. 860, 900), cached; 0 if the
+// query fails.
+static inline int swa_device_arch_x100() {
+    // Cached on success only: a failed query (e.g. no context yet) is retried.
+    static int arch = -1;
+    if (arch < 0) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+            arch = prop.major * 100 + prop.minor * 10;
+        else
+            return 0;
+    }
+    return arch;
+}
 
 static inline bool swa_device_supports_mma(bool need_bf16) {
-    static int cc_major = -1, cc_minor = -1;
-    if (cc_major < 0) {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-        cc_major = prop.major; cc_minor = prop.minor;
-    }
-    const int cc = cc_major * 10 + cc_minor;
-    return need_bf16 ? (cc >= 80) : (cc >= 70);
+    const int arch = swa_device_arch_x100();
+    return need_bf16 ? (arch >= 800) : (arch >= 700);
 }
 
 // sm_80 for fp16 too: mma.m16n8k16 does not exist on Turing (see kernel_mma_ptx.cuh).
 static inline bool swa_device_supports_mma_reg(bool need_bf16) {
-    if (!swa_device_supports_mma(need_bf16)) return false;
-    int dev = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-    return (prop.major * 10 + prop.minor) >= 80;
+    return swa_device_supports_mma(need_bf16) && swa_device_arch_x100() >= 800;
 }
 
 static inline bool swa_env_flag(const char* name) {
@@ -698,7 +719,8 @@ static inline bool swa_sync_after_launch() {
     return on;
 }
 
-// Warps per block for the MMA kernels.
+// Warps per block for the per-warp MMA kernels (all but the register forward,
+// which sizes its own cooperative block).
 //
 // Shared memory is carved PER WARP and the warps of a block never cooperate, so
 // the block size is a pure packing decision. Maximise warps per SM, not warps per
@@ -707,12 +729,18 @@ static inline bool swa_sync_after_launch() {
 static inline int swa_mma_warps_per_block(size_t per_warp) {
     if (per_warp == 0) return 1;
     static size_t smem_per_sm = 0;
+    // The driver reserves this much shared memory per resident block (1 KB on
+    // sm_80+); not counting it overestimated residency on the A6000 (100 KB/SM),
+    // e.g. 3 x 33 KB blocks "fit" but only 2 x (33 + 1) KB do.
+    static size_t smem_reserved = 0;
     if (smem_per_sm == 0) {
         int dev = 0;
         cudaDeviceProp prop{};
         if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+            cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
             smem_per_sm = (size_t)prop.sharedMemPerMultiprocessor;
+            smem_reserved = (size_t)prop.reservedSharedMemPerBlock;
+        }
         if (smem_per_sm == 0) smem_per_sm = 48u * 1024u;
     }
     // No opt-in carveout is requested, so a block may not exceed 48 KB.
@@ -721,7 +749,7 @@ static inline int swa_mma_warps_per_block(size_t per_warp) {
     for (int w = 1; w <= 4; ++w) {
         const size_t need = per_warp * (size_t)w;
         if (need > per_block_cap) break;
-        const int blocks = (int)(smem_per_sm / need);
+        const int blocks = (int)(smem_per_sm / (need + smem_reserved));
         if (blocks < 1) break;
         const int warps = blocks * w;
         // >= so ties go to the LARGER block: same residency, fewer blocks to
@@ -741,7 +769,7 @@ static inline bool swa_use_mma(at::ScalarType dtype, int head_dim,
     const bool is_half = (dtype == at::ScalarType::Half);
     const bool is_bf16 = (dtype == at::ScalarType::BFloat16);
     if (!is_half && !is_bf16) { if (reason) *reason = "dtype has no tensor-core path (need fp16/bf16)"; return false; }
-    if (!swa_mma_head_dim_ok(head_dim)) { if (reason) *reason = "head_dim must be a multiple of 16 and <= 128"; return false; }
+    if (!swa_mma_head_dim_ok(head_dim)) { if (reason) *reason = "head_dim must be 16, 32, 64 or 128"; return false; }
     if (num_spatial_dims < 1) { if (reason) *reason = "no spatial dims"; return false; }
     // A last axis shorter than half a tile is mostly padding; the scalar path
     // is better there.
@@ -828,7 +856,7 @@ __global__ void forward_kernel_grouped(
     if (query_idx < num_registers) {
         // Register queries are NOT handled here: they attend every key, which is
         // spread across the GPU by the split-KV path (forward_kernel_registers_split
-        // + merge). See SWA_REGISTER_SPLITS.
+        // + merge). See swa_register_splits_target.
         return;
     } else {
         // Phase 1: all register keys.
@@ -893,34 +921,65 @@ __global__ void forward_kernel_grouped(
 
 // Chosen so the split path fills a large GPU without shrinking chunks into
 // launch-overhead territory. MIN_CHUNK keeps num_splits at 1 for short sequences.
-#define SWA_REGISTER_SPLIT_TARGET_GROUPS 8192
+// TARGET/MAX are sized for the largest GPUs: at 128 splits the forward and
+// register-dQ splits left a 132-SM sm_90 part at ~12% occupancy.
+#ifndef SWA_REGISTER_SPLIT_TARGET_GROUPS
+#define SWA_REGISTER_SPLIT_TARGET_GROUPS 65536
+#endif
+#ifndef SWA_REGISTER_SPLIT_MIN_CHUNK
 #define SWA_REGISTER_SPLIT_MIN_CHUNK     256
-#define SWA_REGISTER_SPLIT_MAX           128
+#endif
+#ifndef SWA_REGISTER_SPLIT_MAX
+#define SWA_REGISTER_SPLIT_MAX           1024
+#endif
+// The register dK/dV kernel accumulates every split into the SAME num_registers rows
+// per head with atomicAdd, so more splits serialise on those addresses (1024 instead
+// of 128 splits: ~+18% bwd, +24% step at 262k tokens). Hence its own, lower target
+// and cap.
+#ifndef SWA_DKV_REG_SPLIT_TARGET
+#define SWA_DKV_REG_SPLIT_TARGET         8192
+#endif
+#ifndef SWA_DKV_REG_SPLIT_MAX
+#define SWA_DKV_REG_SPLIT_MAX            128
+#endif
+// Register dK/dV fused into the TPxTL dQ kernel (see backward_dq_kernel_mma_reg_tp):
+// spatial queries' contributions go to SWA_REG_DKV_SLOTS fp32 partial buffers per
+// head (atomics, contention / SLOTS), summed by merge_register_dkv_kernel; the
+// grouped register kernel then only covers the register queries.
+// Register-QUERY dQ fused into the dKV kernel's phase 1 (see backward_dkv_kernel_mma_reg)
+// uses the same slot count; the register dQ split kernel then only covers the
+// register keys.
+#ifndef SWA_REG_DKV_SLOTS
+#define SWA_REG_DKV_SLOTS 32
+#endif
 
-static inline int swa_register_splits(int64_t base_groups, int seq_len) {
-    if (base_groups <= 0) return 1;
-    int64_t want = (SWA_REGISTER_SPLIT_TARGET_GROUPS + base_groups - 1) / base_groups;
-    int64_t cap  = seq_len / SWA_REGISTER_SPLIT_MIN_CHUNK;
-    if (cap < 1) cap = 1;
-    if (want > cap) want = cap;
-    if (want > SWA_REGISTER_SPLIT_MAX) want = SWA_REGISTER_SPLIT_MAX;
-    if (want < 1) want = 1;
-    return static_cast<int>(want);
-}
-
-static inline int swa_register_splits_target(int64_t base_groups, int seq_len,
-                                             int target_groups) {
+// Number of key (or query) chunks a register-token split kernel cuts the sequence
+// into: enough groups to reach `target_groups`, but no chunk shorter than
+// SWA_REGISTER_SPLIT_MIN_CHUNK and at most `max_splits` chunks.
+static inline int swa_register_splits_target(
+        int64_t base_groups, int seq_len,
+        int target_groups = SWA_REGISTER_SPLIT_TARGET_GROUPS,
+        int max_splits = SWA_REGISTER_SPLIT_MAX) {
     if (base_groups <= 0) return 1;
     int64_t want = (target_groups + base_groups - 1) / base_groups;
     int64_t cap  = seq_len / SWA_REGISTER_SPLIT_MIN_CHUNK;
     if (cap < 1) cap = 1;
     if (want > cap) want = cap;
-    if (want > SWA_REGISTER_SPLIT_MAX) want = SWA_REGISTER_SPLIT_MAX;
+    if (want > max_splits) want = max_splits;
     if (want < 1) want = 1;
     return static_cast<int>(want);
 }
 
-template <typename scalar_t, int PER_LANE, int GROUP>
+// REGISTER-QUERY TILE for the forward split: one group computes RT register
+// queries against its key chunk, so each key's K/V is read once per tile instead of
+// once per register query, and the RT softmax chains give the serial key loop RT
+// independent dependency chains. Partial rows are per register query:
+// row = (bh * num_registers + rq) * num_splits + split.
+#ifndef SWA_REG_FWD_RT
+#define SWA_REG_FWD_RT 4
+#endif
+
+template <typename scalar_t, int PER_LANE, int GROUP, int RT = SWA_REG_FWD_RT>
 __global__ void forward_kernel_registers_split(
     const scalar_t* __restrict__ q_ptr, const scalar_t* __restrict__ k_ptr,
     const scalar_t* __restrict__ v_ptr,
@@ -934,18 +993,20 @@ __global__ void forward_kernel_registers_split(
 
     const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
     const int group_id = thread_id / GROUP;
+    const int rtiles = (num_registers + RT - 1) / RT;
     const int64_t total_groups =
-        static_cast<int64_t>(batch_size) * heads * num_registers * num_splits;
+        static_cast<int64_t>(batch_size) * heads * rtiles * num_splits;
     if (group_id >= total_groups) return;
 
     const int lane = thread_id % GROUP;
     const int off = lane * PER_LANE;
 
-    // group_id = (slot * num_splits) + split_idx, slot = batch_head * nreg + rq
+    // group_id = (tslot * num_splits) + split_idx, tslot = batch_head * rtiles + rtile
     const int split_idx = group_id % num_splits;
-    const int slot = group_id / num_splits;
-    const int query_idx = slot % num_registers;       // register queries are tokens [0, nreg)
-    const int batch_head_idx = slot / num_registers;
+    const int tslot = group_id / num_splits;
+    const int q0 = (tslot % rtiles) * RT;             // register queries are tokens [0, nreg)
+    const int nr = min(RT, num_registers - q0);
+    const int batch_head_idx = tslot / rtiles;
     // Addressed by stride (see swa_row_base). L and D stay row-indexed
     // ([batch, heads, seq]) via batch_head_idx.
     const size_t row_base = swa_row_base(batch_head_idx, heads, seq_len,
@@ -956,49 +1017,75 @@ __global__ void forward_kernel_registers_split(
     int key_end = key_begin + chunk;
     if (key_end > seq_len) key_end = seq_len;
 
-    const scalar_t* q_i = q_ptr + SWA_ROW(row_base, row_stride, query_idx) + off;
-    const vec_t q_reg = SWA_VEC_LD(q_i);
-    acc_t acc[PER_LANE];
+    vec_t q_reg[RT];
+    acc_t acc[RT][PER_LANE];
+    acc_t m_i[RT], l_i[RT];
     #pragma unroll
-    for (int t = 0; t < PER_LANE; ++t) acc[t] = 0.0;
+    for (int j = 0; j < RT; ++j) {
+        // Past num_registers: re-read the tile's first query; never stored.
+        const int qj = q0 + (j < nr ? j : 0);
+        q_reg[j] = SWA_VEC_LD(q_ptr + SWA_ROW(row_base, row_stride, qj) + off);
+        #pragma unroll
+        for (int t = 0; t < PER_LANE; ++t) acc[j][t] = 0.0;
+        m_i[j] = -INFINITY;
+        l_i[j] = 0.0;
+    }
 
-    acc_t m_i = -INFINITY;
-    acc_t l_i = 0.0;
-
-    // Identical body to SWA_FWD_ONE_KEY; duplicated because that macro is
-    // #undef'd at the end of forward_kernel_grouped and depends on its locals.
+    // Identical body to SWA_FWD_ONE_KEY (per register query of the tile);
+    // duplicated because that macro is #undef'd at the end of
+    // forward_kernel_grouped and depends on its locals.
     for (int key_idx = key_begin; key_idx < key_end; ++key_idx) {
         const vec_t _k = SWA_VEC_LD(k_ptr + SWA_ROW(row_base, row_stride, key_idx) + off);
         const vec_t _v = SWA_VEC_LD(v_ptr + SWA_ROW(row_base, row_stride, key_idx) + off);
-        red_t _partial = 0;
+        red_t _partial[RT];
         #pragma unroll
-        for (int _t = 0; _t < PER_LANE; ++_t)
-            _partial += static_cast<red_t>(q_reg[_t]) * static_cast<red_t>(_k[_t]);
+        for (int j = 0; j < RT; ++j) {
+            _partial[j] = 0;
+            #pragma unroll
+            for (int _t = 0; _t < PER_LANE; ++_t)
+                _partial[j] += static_cast<red_t>(q_reg[j][_t]) * static_cast<red_t>(_k[_t]);
+        }
         #pragma unroll
         for (int _m = GROUP / 2; _m > 0; _m >>= 1)
-            _partial += __shfl_xor_sync(group_mask, _partial, _m, GROUP);
-        acc_t _score = static_cast<acc_t>(_partial) * scale;
-        SWA_SOFTMAX_RESCALE(acc_t, m_i, _score, _alpha, _beta)
-        l_i = _alpha * l_i + _beta;
+            #pragma unroll
+            for (int j = 0; j < RT; ++j)
+                _partial[j] += __shfl_xor_sync(group_mask, _partial[j], _m, GROUP);
         #pragma unroll
-        for (int _t = 0; _t < PER_LANE; ++_t)
-            acc[_t] = _alpha * acc[_t] + _beta * static_cast<acc_t>(_v[_t]);
+        for (int j = 0; j < RT; ++j) {
+            acc_t _score = static_cast<acc_t>(_partial[j]) * scale;
+            SWA_SOFTMAX_RESCALE(acc_t, m_i[j], _score, _alpha, _beta)
+            l_i[j] = _alpha * l_i[j] + _beta;
+            #pragma unroll
+            for (int _t = 0; _t < PER_LANE; ++_t)
+                acc[j][_t] = _alpha * acc[j][_t] + _beta * static_cast<acc_t>(_v[_t]);
+        }
     }
 
     // UNNORMALISED - the merge divides once, after combining every split.
-    acc_t* po = partial_out + static_cast<int64_t>(group_id) * head_dim + off;
     #pragma unroll
-    for (int t = 0; t < PER_LANE; ++t) po[t] = acc[t];
-
-    if (lane == 0) {
-        acc_t* pml = partial_ml + static_cast<int64_t>(group_id) * 2;
-        pml[0] = m_i;
-        pml[1] = l_i;
+    for (int j = 0; j < RT; ++j) {
+        if (j >= nr) break;
+        const int64_t prow = (static_cast<int64_t>(batch_head_idx) * num_registers + q0 + j)
+                             * num_splits + split_idx;
+        acc_t* po = partial_out + prow * head_dim + off;
+        #pragma unroll
+        for (int t = 0; t < PER_LANE; ++t) po[t] = acc[j][t];
+        if (lane == 0) {
+            acc_t* pml = partial_ml + prow * 2;
+            pml[0] = m_i[j];
+            pml[1] = l_i[j];
+        }
     }
 }
 
+// One block per register query, with the splits spread over the block (one
+// thread per head dim looping serially over every split was latency-bound:
+// 129 us for 256 splits on sm_90). Threads = SWA_MERGE_THREADS, split into
+// G = threads / D groups of D head-dim lanes (D = min(head_dim, threads));
+// group g sums splits g, g + G, ...; the groups are then reduced in shared memory.
+#define SWA_MERGE_THREADS 256
 template <typename scalar_t>
-__global__ void merge_register_splits_kernel(
+__global__ void __launch_bounds__(SWA_MERGE_THREADS) merge_register_splits_kernel(
     const typename swa_acc<scalar_t>::type* __restrict__ partial_out,
     const typename swa_acc<scalar_t>::type* __restrict__ partial_ml,
     scalar_t* __restrict__ output_ptr,
@@ -1008,45 +1095,81 @@ __global__ void merge_register_splits_kernel(
     int num_registers, int num_splits) {
 
     using acc_t = typename swa_acc<scalar_t>::type;
+    constexpr int T = SWA_MERGE_THREADS;
+    __shared__ acc_t red[T];
 
     const int slot = blockIdx.x;                       // batch_head * nreg + rq
-    if (slot >= batch_size * heads * num_registers) return;
-    const int d = threadIdx.x;
-    if (d >= head_dim) return;
-
+    if (slot >= batch_size * heads * num_registers) return;   // uniform per block
+    const int tid = threadIdx.x;
     const int query_idx = slot % num_registers;
     const int batch_head_idx = slot / num_registers;
-    // Addressed by stride (see swa_row_base). L and D stay row-indexed
-    // ([batch, heads, seq]) via batch_head_idx.
     const size_t row_base = swa_row_base(batch_head_idx, heads, seq_len,
                                         head_dim, head_stride);
     const int64_t base = static_cast<int64_t>(slot) * num_splits;
 
-    acc_t m = -INFINITY;
-    for (int s = 0; s < num_splits; ++s) {
-        acc_t ms = partial_ml[(base + s) * 2];
-        acc_t ls = partial_ml[(base + s) * 2 + 1];
-        if (ls > 0.0 && ms > m) m = ms;
+    // 1. m = max over non-empty splits (block reduction).
+    acc_t m_loc = -INFINITY;
+    for (int s = tid; s < num_splits; s += T) {
+        const acc_t ms = partial_ml[(base + s) * 2];
+        const acc_t ls = partial_ml[(base + s) * 2 + 1];
+        if (ls > 0.0 && ms > m_loc) m_loc = ms;
     }
+    red[tid] = m_loc;
+    __syncthreads();
+    for (int w = T / 2; w > 0; w >>= 1) {
+        if (tid < w && red[tid + w] > red[tid]) red[tid] = red[tid + w];
+        __syncthreads();
+    }
+    const acc_t m = red[0];
+    __syncthreads();
+    const bool empty = isinf(m);
 
-    acc_t l = 0.0, total = 0.0;
-    if (!isinf(m)) {
-        for (int s = 0; s < num_splits; ++s) {
-            acc_t ms = partial_ml[(base + s) * 2];
-            acc_t ls = partial_ml[(base + s) * 2 + 1];
-            if (ls <= 0.0) continue;                   // empty or all -inf split
-            acc_t w = exp(ms - m);
-            l += ls * w;
-            total += partial_out[(base + s) * head_dim + d] * w;
+    // 2. l = sum_s l_s * exp(m_s - m).
+    acc_t l_loc = 0.0;
+    if (!empty) {
+        for (int s = tid; s < num_splits; s += T) {
+            const acc_t ls = partial_ml[(base + s) * 2 + 1];
+            if (ls > 0.0) l_loc += ls * exp(partial_ml[(base + s) * 2] - m);
         }
     }
+    red[tid] = l_loc;
+    __syncthreads();
+    for (int w = T / 2; w > 0; w >>= 1) {
+        if (tid < w) red[tid] += red[tid + w];
+        __syncthreads();
+    }
+    const acc_t l = red[0];
+    __syncthreads();
+    const bool degenerate = (l == 0.0 || empty);
 
-    const bool degenerate = (l == 0.0 || isinf(m));
-    output_ptr[SWA_ROW(row_base, row_stride, query_idx) + d] =
-        degenerate ? static_cast<scalar_t>(0.0) : static_cast<scalar_t>(total / l);
+    // 3. out[d] = sum_s acc_s[d] * exp(m_s - m) / l, D lanes x G split groups.
+    const int D = head_dim < T ? head_dim : T;
+    const int G = T / D;
+    const int dl = tid % D, g = tid / D;
+    for (int d0 = 0; d0 < head_dim; d0 += D) {
+        const int d = d0 + dl;
+        acc_t tot = 0.0;
+        if (!empty && g < G && d < head_dim) {
+            for (int s = g; s < num_splits; s += G) {
+                const acc_t ls = partial_ml[(base + s) * 2 + 1];
+                if (ls <= 0.0) continue;               // empty or all -inf split
+                tot += partial_out[(base + s) * head_dim + d]
+                     * exp(partial_ml[(base + s) * 2] - m);
+            }
+        }
+        red[tid] = tot;
+        __syncthreads();
+        if (g == 0 && d < head_dim) {
+            acc_t sum = 0.0;
+            for (int k = 0; k < G; ++k) sum += red[k * D + dl];
+            output_ptr[SWA_ROW(row_base, row_stride, query_idx) + d] =
+                degenerate ? static_cast<scalar_t>(0.0) : static_cast<scalar_t>(sum / l);
+        }
+        __syncthreads();
+    }
 
     // Matches forward_kernel_grouped: one writer per (query, stat).
-    if (d == 0) {
+    if (tid == 0) {
         acc_t* l_i_ptr = l_ptr + (static_cast<int64_t>(batch_head_idx) * seq_len + query_idx) * 2;
         swa_l_store2(l_i_ptr, (size_t)0, m, l);
     }
@@ -1151,10 +1274,9 @@ std::vector<at::Tensor> swa_forward_typed(
         TORCH_CHECK(false, "SWA_FORCE_MMA is set but the tensor-core path was "
                     "not selected: ", mma_reason);
     }
-    // The register-resident kernel needs ldmatrix (sm_75) on top of the mma
-    // itself, and is only instantiated for head_dims whose accumulator register
-    // count is a compile-time constant. Anything else keeps the wmma kernel
-    // (also forced by SWA_DISABLE_MMA_REG=1).
+    // The register-resident kernel needs mma.m16n8k16 (sm_80, for fp16 too) and a
+    // compile-time head_dim (16/32/64/128) so its accumulator stays in registers.
+    // Otherwise (fp16 on sm_70/sm_75, or SWA_DISABLE_MMA_REG=1) the WMMA kernel runs.
     const bool use_mma_reg = use_mma
         && swa_mma_reg_head_dim_ok(head_dim)
         && swa_device_supports_mma_reg(q.scalar_type() == at::ScalarType::BFloat16)
@@ -1163,25 +1285,11 @@ std::vector<at::Tensor> swa_forward_typed(
     int mma_tiles_per_row = 0, mma_tiles_total = 0, mma_warps_per_block = 0;
     int mma_prev_blocks = 1, mma_blocks_per_bh = 0;
     int64_t mma_blocks = 0; size_t mma_smem = 0;
-    // Volumetric DL tile (rank 3/4 forward only, see forward_kernel_mma_reg_dl).
-    // Off unless SWA_MMA_DL>1, the shape is rank 3/4, and the smem fits 48 KB.
-    bool use_mma_dl = false;
-    int mma_dl = 1, mma_depth_blocks = 1, mma_blocks_per_bh_dl = 0;
-    int64_t mma_blocks_dl = 0; size_t mma_smem_dl = 0;
-    // Cooperative-BW forward extended to axis 0 (rank 4 only, see
-    // forward_kernel_mma_reg_bw4): more warps sharing a bigger staged key box.
-    bool use_mma_bw4 = false;
-    int mma_bw0 = 1, mma_axis0_blocks = 1, mma_blocks_per_bh_bw4 = 0;
-    int64_t mma_blocks_bw4 = 0; size_t mma_smem_bw4 = 0;
-    // Keys-per-chunk (NKT) is a template parameter but only NKT=2 is instantiated,
-    // so there is deliberately no env knob for it.
-    // Query tile is TP (second-to-last axis) x 16/TP (last axis); a square tile
-    // issues fewer q-k pairs for the same output. Default TP=4.
-    constexpr int mma_skip = 1;
-    constexpr int mma_walk_all = 0;
-    static const int mma_tp_env = swa_env_int("SWA_MMA_TP", 4, 1, 4);
-    int mma_tp = mma_tp_env;
-    if (mma_tp != 1 && mma_tp != 2 && mma_tp != 4) mma_tp = 4;
+    // Register-kernel query tile: TP rows on the second-to-last axis x 16/TP on the
+    // last. A square 4x4 tile issues fewer q-k pairs for the same output than a
+    // 1x16 strip; rank 1 has no second-to-last axis, so it uses the strip (TP=1).
+    // SWA_LAUNCH_MMA_REG instantiates exactly these two.
+    const int mma_tp = (num_spatial_dims >= 2) ? 4 : 1;
     if (use_mma) {
         const int G_last = (int)effective_spatial_dims.back();
         int n_spatial = 1;
@@ -1195,9 +1303,7 @@ std::vector<at::Tensor> swa_forward_typed(
             // tiled axis and shared memory is sized per BLOCK, not per warp.
             // SWA_MMA_BW overrides the heuristic; clamped to {1,2,4,8} because the
             // kernel derives BW from blockDim.x/32 and indexes per-warp slabs with it.
-            if (num_spatial_dims < 2) mma_tp = 1;
-            mma_warps_per_block = swa_mma_block_warps(window_size, num_spatial_dims,
-                                                      mma_tp);
+            mma_warps_per_block = swa_mma_block_warps(window_size, num_spatial_dims);
             // Rank 1 has no second-to-last axis to tile, so BW>1 would leave
             // every extra warp with no queries; the override must not force that.
             if (num_spatial_dims >= 2) {
@@ -1205,6 +1311,11 @@ std::vector<at::Tensor> swa_forward_typed(
                 if (bw_env == 1 || bw_env == 2 || bw_env == 4 || bw_env == 8)
                     mma_warps_per_block = bw_env;
             }
+            // The double-buffered key box must fit the 48 KB per-block default
+            // (no opt-in is requested): e.g. SWA_MMA_BW=8 at hd128 needs ~53 KB.
+            while (mma_warps_per_block > 1 &&
+                   swa_mma_fwd_coop_smem(head_dim, mma_warps_per_block, SWA_FWD_NKT) > 49152)
+                mma_warps_per_block /= 2;
             const int G_prev = (num_spatial_dims >= 2)
                              ? (int)effective_spatial_dims[num_spatial_dims - 2] : 1;
             // The register path's tiling is TPx(16/TP), so it does NOT share
@@ -1215,58 +1326,9 @@ std::vector<at::Tensor> swa_forward_typed(
             mma_prev_blocks = (G_prev + prev_span - 1) / prev_span;
             const int outer = n_spatial / (G_last * G_prev);
             mma_blocks_per_bh = outer * mma_prev_blocks * mma_tiles_per_row;
-            // Only used by the occupancy/limit checks below; the register
-            // launch computes its own from its template arguments.
-            mma_smem = swa_mma_fwd_coop_smem(head_dim, mma_warps_per_block, 2);
+            // mma_smem stays unused here: the register launch sizes its shared
+            // memory from its own template arguments (SWA_LAUNCH_MMA_REG_RANK).
             mma_blocks = (int64_t)batch_size * heads * mma_blocks_per_bh;
-
-            // Volumetric DL tile: dilate one more axis (last_ax-2, "depth") beyond
-            // TP/TL. Rank 3/4 only, and only at HD64/TP4 (the instantiated
-            // combination, see SWA_LAUNCH_MMA_REG_DL). DL=3 is rank-3 only.
-            //
-            // NOT `static` (unlike SWA_MMA_TP/SWA_MMA_BW): callers may change this
-            // env var between calls within one process.
-            const int mma_dl_env = swa_env_int("SWA_MMA_DL", 1, 1, 3);
-            mma_dl = (mma_dl_env == 3) ? 3 : (mma_dl_env == 2) ? 2 : 1;
-            if (mma_dl == 3 && swa_kernel_arm != SwaKernelArm::kRank3) mma_dl = 2;
-            if (mma_dl > 1 && head_dim == 64 && mma_tp == 4
-                && (swa_kernel_arm == SwaKernelArm::kRank3
-                    || swa_kernel_arm == SwaKernelArm::kRank4)) {
-                const int depth_ax = num_spatial_dims - 3;
-                const int G_depth = (int)effective_spatial_dims[depth_ax];
-                mma_depth_blocks = (G_depth + mma_dl - 1) / mma_dl;
-                const int outer_rest = n_spatial / (G_last * G_prev * G_depth);
-                mma_blocks_per_bh_dl = outer_rest * mma_depth_blocks
-                                     * mma_prev_blocks * mma_tiles_per_row;
-                mma_smem_dl = swa_mma_fwd_coop_smem_dl(head_dim, mma_warps_per_block,
-                                                       2, mma_dl);
-                // No cudaFuncSetAttribute opt-in for this kernel family: fall back to
-                // the non-DL kernel rather than exceed the 48 KB static limit.
-                if (mma_smem_dl <= 49152) {
-                    use_mma_dl = true;
-                    mma_blocks_dl = (int64_t)batch_size * heads * mma_blocks_per_bh_dl;
-                }
-            }
-
-            // Cooperative-BW forward, axis 0 (rank 4 only). Not combined with DL:
-            // DL wins if both are requested. NOT `static`, same as mma_dl_env.
-            const int mma_bw0_env = swa_env_int("SWA_MMA_BW0", 1, 1, 2);
-            mma_bw0 = (mma_bw0_env == 2) ? 2 : 1;
-            if (mma_bw0 > 1 && head_dim == 64 && mma_tp == 4 && !use_mma_dl
-                && swa_kernel_arm == SwaKernelArm::kRank4) {
-                const int G0 = (int)effective_spatial_dims[0];
-                const int G1 = (int)effective_spatial_dims[1];
-                mma_axis0_blocks = (G0 + mma_bw0 - 1) / mma_bw0;
-                mma_blocks_per_bh_bw4 = G1 * mma_axis0_blocks
-                                      * mma_prev_blocks * mma_tiles_per_row;
-                mma_smem_bw4 = swa_mma_fwd_coop_smem_bw4(
-                    head_dim, mma_warps_per_block * mma_bw0, 2);
-                // Same 48 KB static-limit fallback as DL above.
-                if (mma_smem_bw4 <= 49152) {
-                    use_mma_bw4 = true;
-                    mma_blocks_bw4 = (int64_t)batch_size * heads * mma_blocks_per_bh_bw4;
-                }
-            }
         } else {
             // WMMA path: one INDEPENDENT tile per warp, shared memory per warp,
             // so warps_per_block is only a packing choice.
@@ -1296,7 +1358,8 @@ std::vector<at::Tensor> swa_forward_typed(
 // window paths call this too.
 #define SWA_LAUNCH_REGISTER_SPLIT(PL, GRP)                                           \
         if (num_registers > 0) {                                                     \
-            const int64_t _rthreads = reg_base * reg_splits * (GRP);                 \
+            const int64_t _rthreads = reg_base / num_registers                      \
+                * ((num_registers + SWA_REG_FWD_RT - 1) / SWA_REG_FWD_RT) * reg_splits * (GRP); \
             const dim3 _rblocks(static_cast<unsigned>((_rthreads + 255) / 256), 1, 1); \
             forward_kernel_registers_split<scalar_t, PL, GRP><<<_rblocks, threads>>>( \
                 q_reshaped.data_ptr<scalar_t>(), k_reshaped.data_ptr<scalar_t>(),    \
@@ -1304,7 +1367,7 @@ std::vector<at::Tensor> swa_forward_typed(
                 partial_out.data_ptr<acc_ptr_t>(), partial_ml.data_ptr<acc_ptr_t>(), \
                 batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, reg_splits);    \
             const dim3 _mblocks(static_cast<unsigned>(reg_base), 1, 1);              \
-            const dim3 _mthreads(static_cast<unsigned>(head_dim), 1, 1);             \
+            const dim3 _mthreads(static_cast<unsigned>(SWA_MERGE_THREADS), 1, 1); \
             merge_register_splits_kernel<scalar_t><<<_mblocks, _mthreads>>>(         \
                 partial_out.data_ptr<acc_ptr_t>(), partial_ml.data_ptr<acc_ptr_t>(), \
                 output.data_ptr<scalar_t>(), L.data_ptr<acc_ptr_t>(),                \
@@ -1314,110 +1377,44 @@ std::vector<at::Tensor> swa_forward_typed(
 // Tensor-core window queries + the usual register split.
 // head_dim must be a COMPILE-TIME constant for the register kernel: its output
 // accumulator is a register array, which a runtime index would push to local memory.
-// The shared-memory size is computed HERE from the same NKTV the template is
+// The shared-memory size is computed HERE from the same SWA_FWD_NKT the template is
 // instantiated with; a mismatch would silently corrupt the staged key box.
-#define SWA_LAUNCH_MMA_REG_NKT_RANK(HDV, NKTV, TPV, R1, R2, R3, R4, R5, R6)          \
-    forward_kernel_mma_reg<scalar_t, HDV, NKTV, TPV, R1, R2, R3, R4, R5, R6>         \
+#define SWA_LAUNCH_MMA_REG_RANK(HDV, TPV, R1, R2, R3, R4, R5, R6)                    \
+    forward_kernel_mma_reg<scalar_t, HDV, SWA_FWD_NKT, TPV, R1, R2, R3, R4, R5, R6>  \
         <<<(unsigned)mma_blocks, (unsigned)(32 * mma_warps_per_block),               \
-           swa_mma_fwd_coop_smem(HDV, mma_warps_per_block, NKTV)>>>(                  \
+           swa_mma_fwd_coop_smem(HDV, mma_warps_per_block, SWA_FWD_NKT)>>>(          \
         q_reshaped.data_ptr<scalar_t>(), k_reshaped.data_ptr<scalar_t>(),            \
         v_reshaped.data_ptr<scalar_t>(),                                             \
         output.data_ptr<scalar_t>(), L.data_ptr<acc_ptr_t>(),                        \
-        batch_size, heads, seq_len, head_dim, head_stride, row_stride,                                        \
+        batch_size, heads, seq_len, head_dim, head_stride, row_stride,               \
         num_registers, window_size, spatial_dims_ptr, num_spatial_dims,              \
-        mma_tiles_per_row, mma_prev_blocks, mma_blocks_per_bh, mma_skip,       \
-        mma_walk_all)
+        mma_tiles_per_row, mma_prev_blocks, mma_blocks_per_bh)
 
-#define SWA_LAUNCH_MMA_REG_NKT(HDV, NKTV, TPV)                                       \
-    do {                                                                             \
-        /* RANK* booleans only make the walk's axis count compile-time; they    */ \
-        /* are head_dim-independent. Rank 1 forces TP=1 upstream, so it has     */ \
-        /* its own branch; ranks 2-6 share the TP=4 gate (head_dim <= 128).     */ \
-        if constexpr ((TPV) == 1) {                                                  \
-            if (swa_kernel_arm == SwaKernelArm::kRank1) {                            \
-                SWA_LAUNCH_MMA_REG_NKT_RANK(HDV, NKTV, TPV, true, false, false, false, false, false); \
-            } else {                                                                 \
-                SWA_LAUNCH_MMA_REG_NKT_RANK(HDV, NKTV, TPV, false, false, false, false, false, false); \
-            }                                                                        \
-        } else if constexpr (((HDV) == 64 || (HDV) == 32 || (HDV) == 16 || (HDV) == 128) && (TPV) == 4) {          \
-            if (swa_kernel_arm == SwaKernelArm::kRank2) {                            \
-                SWA_LAUNCH_MMA_REG_NKT_RANK(HDV, NKTV, TPV, false, true, false, false, false, false); \
-            } else if (swa_kernel_arm == SwaKernelArm::kRank3) {                     \
-                SWA_LAUNCH_MMA_REG_NKT_RANK(HDV, NKTV, TPV, false, false, true, false, false, false); \
-            } else if (swa_kernel_arm == SwaKernelArm::kRank4) {                     \
-                SWA_LAUNCH_MMA_REG_NKT_RANK(HDV, NKTV, TPV, false, false, false, true, false, false); \
-            } else if (swa_kernel_arm == SwaKernelArm::kRank5) {                     \
-                SWA_LAUNCH_MMA_REG_NKT_RANK(HDV, NKTV, TPV, false, false, false, false, true, false); \
-            } else if (swa_kernel_arm == SwaKernelArm::kRank6) {                     \
-                SWA_LAUNCH_MMA_REG_NKT_RANK(HDV, NKTV, TPV, false, false, false, false, false, true); \
-            } else {                                                                 \
-                SWA_LAUNCH_MMA_REG_NKT_RANK(HDV, NKTV, TPV, false, false, false, false, false, false); \
-            }                                                                        \
-        } else {                                                                     \
-            SWA_LAUNCH_MMA_REG_NKT_RANK(HDV, NKTV, TPV, false, false, false, false, false, false); \
-        }                                                                            \
-    } while (0)
-
-// Only (NKT=2, TP=1) and (NKT=2, TP=4) are instantiated, to keep build time
-// down. NKT=4 is supported by kernel_mma.cuh but was not faster; re-enabling it
-// is one line here.
+// RANK* booleans only make the walk's axis count compile-time. Rank 1 takes the
+// 1x16 strip (TP=1), every other rank the 4x4 tile (TP=4); this must match mma_tp,
+// from which the grid was sized.
 #define SWA_LAUNCH_MMA_REG(HDV)                                                      \
     do {                                                                             \
-        if constexpr ((HDV) == 64) {                                                 \
-            if (mma_tp == 4)      { SWA_LAUNCH_MMA_REG_NKT(HDV, 2, 4); }             \
-            else if (mma_tp == 2) { SWA_LAUNCH_MMA_REG_NKT(HDV, 2, 2); }             \
-            else                  { SWA_LAUNCH_MMA_REG_NKT(HDV, 2, 1); }             \
+        if (swa_kernel_arm == SwaKernelArm::kRank1) {                                \
+            SWA_LAUNCH_MMA_REG_RANK(HDV, 1, true, false, false, false, false, false); \
+        } else if (swa_kernel_arm == SwaKernelArm::kRank2) {                         \
+            SWA_LAUNCH_MMA_REG_RANK(HDV, 4, false, true, false, false, false, false); \
+        } else if (swa_kernel_arm == SwaKernelArm::kRank3) {                         \
+            SWA_LAUNCH_MMA_REG_RANK(HDV, 4, false, false, true, false, false, false); \
+        } else if (swa_kernel_arm == SwaKernelArm::kRank4) {                         \
+            SWA_LAUNCH_MMA_REG_RANK(HDV, 4, false, false, false, true, false, false); \
+        } else if (swa_kernel_arm == SwaKernelArm::kRank5) {                         \
+            SWA_LAUNCH_MMA_REG_RANK(HDV, 4, false, false, false, false, true, false); \
+        } else if (swa_kernel_arm == SwaKernelArm::kRank6) {                         \
+            SWA_LAUNCH_MMA_REG_RANK(HDV, 4, false, false, false, false, false, true); \
         } else {                                                                     \
-            if (mma_tp == 4)      { SWA_LAUNCH_MMA_REG_NKT(HDV, 2, 4); }             \
-            else if (mma_tp == 2) { SWA_LAUNCH_MMA_REG_NKT(HDV, 2, 2); }             \
-            else                  { SWA_LAUNCH_MMA_REG_NKT(HDV, 2, 1); }             \
+            SWA_LAUNCH_MMA_REG_RANK(HDV, 4, false, false, false, false, false, false); \
         }                                                                            \
     } while (0)
-
-// Volumetric forward (rank 3/4 only, SWA_MMA_DL=2; DL=3 is rank 3 only).
-// HD64/TP4/NKT2 is the only instantiated combination; use_mma_dl is only set under
-// that gate, but DL itself is runtime-selected (2 vs 3).
-#define SWA_LAUNCH_MMA_REG_DL_RANK(DLV, R3, R4)                                     \
-    forward_kernel_mma_reg_dl<scalar_t, 64, 2, 4, DLV, R3, R4>                      \
-        <<<(unsigned)mma_blocks_dl, (unsigned)(32 * mma_warps_per_block),           \
-           mma_smem_dl>>>(                                                          \
-        q_reshaped.data_ptr<scalar_t>(), k_reshaped.data_ptr<scalar_t>(),           \
-        v_reshaped.data_ptr<scalar_t>(),                                            \
-        output.data_ptr<scalar_t>(), L.data_ptr<acc_ptr_t>(),                       \
-        batch_size, heads, seq_len, head_dim, head_stride, row_stride,              \
-        num_registers, window_size, spatial_dims_ptr, num_spatial_dims,             \
-        mma_tiles_per_row, mma_prev_blocks, mma_depth_blocks, mma_blocks_per_bh_dl)
-
-#define SWA_LAUNCH_MMA_REG_DL()                                                     \
-    do {                                                                            \
-        if (swa_kernel_arm == SwaKernelArm::kRank3) {                               \
-            if (mma_dl == 3) { SWA_LAUNCH_MMA_REG_DL_RANK(3, true, false); }        \
-            else             { SWA_LAUNCH_MMA_REG_DL_RANK(2, true, false); }        \
-        } else {                                                                    \
-            SWA_LAUNCH_MMA_REG_DL_RANK(2, false, true);                             \
-        }                                                                           \
-    } while (0)
-
-// Cooperative-BW forward, axis 0 (rank 4 only, SWA_MMA_BW0=2; the only
-// instantiated value).
-#define SWA_LAUNCH_MMA_REG_BW4()                                                    \
-    forward_kernel_mma_reg_bw4<scalar_t, 64, 2, 4, 2>                               \
-        <<<(unsigned)mma_blocks_bw4, (unsigned)(32 * mma_warps_per_block * mma_bw0), \
-           mma_smem_bw4>>>(                                                         \
-        q_reshaped.data_ptr<scalar_t>(), k_reshaped.data_ptr<scalar_t>(),           \
-        v_reshaped.data_ptr<scalar_t>(),                                            \
-        output.data_ptr<scalar_t>(), L.data_ptr<acc_ptr_t>(),                       \
-        batch_size, heads, seq_len, head_dim, head_stride, row_stride,              \
-        num_registers, window_size, spatial_dims_ptr, num_spatial_dims,             \
-        mma_tiles_per_row, mma_prev_blocks, mma_axis0_blocks, mma_blocks_per_bh_bw4)
 
 #define LAUNCH_MMA(PL, GRP)                                                          \
     do {                                                                             \
-        if (use_mma_dl) {                                                            \
-            SWA_LAUNCH_MMA_REG_DL();                                                 \
-        } else if (use_mma_bw4) {                                                    \
-            SWA_LAUNCH_MMA_REG_BW4();                                                \
-        } else if (use_mma_reg) {                                                    \
+        if (use_mma_reg) {                                                           \
             switch (head_dim) {                                                      \
                 case 16:  SWA_LAUNCH_MMA_REG(16);  break;                            \
                 case 32:  SWA_LAUNCH_MMA_REG(32);  break;                            \
@@ -1452,7 +1449,12 @@ std::vector<at::Tensor> swa_forward_typed(
         // Workspace for the register split-KV path:
         // (batch*heads*num_registers) x reg_splits, small next to q/k/v.
         const int64_t reg_base = static_cast<int64_t>(batch_size) * heads * num_registers;
-        const int reg_splits = (num_registers > 0) ? swa_register_splits(reg_base, seq_len) : 1;
+        // Splits sized from the TILED group count (bh * ceil(nreg / RT)), so a register-
+        // query tile does not shrink the grid (MIN_CHUNK / MAX still cap it).
+        const int reg_splits = (num_registers > 0)
+            ? swa_register_splits_target(static_cast<int64_t>(batch_size) * heads
+                                  * ((num_registers + SWA_REG_FWD_RT - 1) / SWA_REG_FWD_RT), seq_len)
+            : 1;
         at::Tensor partial_out, partial_ml;
         if (num_registers > 0 && use_grouped) {
             auto acc_opts = q.options().dtype(acc_dtype);
@@ -1632,7 +1634,9 @@ __global__ void backward_dq_kernel(
     // probability below is divided by it.
     acc_t max_logit, l_sum;
     swa_l_load2(l_i, (size_t)0, max_logit, l_sum);
-    // No keys attended => no gradient. grad_q was allocated zeroed.
+    // No keys attended => no gradient, and the row is not written: grad_q is
+    // zero-filled when num_registers > 0. Without registers every query attends at
+    // least itself, so this exit is only reached for non-finite scores.
     if (l_sum == 0.0 || isinf(max_logit)) return;
 
     acc_t exp_sum_inv = static_cast<acc_t>(1.0f) / l_sum;
@@ -1962,7 +1966,8 @@ __global__ void backward_dq_kernel_grouped(
     acc_t max_logit, l_sum;
     swa_l_load2(l_i, (size_t)0, max_logit, l_sum);
     // Uniform across the group (same query), so exiting here cannot strand a
-    // subset of the group's lanes in a later shuffle. grad_q was zeroed.
+    // subset of the group's lanes in a later shuffle. The row is not written (see
+    // backward_dq_kernel).
     if (l_sum == 0.0 || isinf(max_logit)) return;
 
     const acc_t exp_sum_inv = static_cast<acc_t>(1.0f) / l_sum;
@@ -1988,7 +1993,7 @@ __global__ void backward_dq_kernel_grouped(
     }
 
     if (query_idx < num_registers) {
-        // Handled by backward_dq_registers_split_kernel (see SWA_REGISTER_SPLITS).
+        // Handled by backward_dq_registers_split_kernel (see swa_register_splits_target).
         return;
     } else {
         for (int key_idx = 0; key_idx < num_registers; ++key_idx) SWA_DQG_ONE_KEY(key_idx)
@@ -2031,7 +2036,12 @@ __global__ void backward_dq_kernel_grouped(
 // are already known from the saved L, so each chunk's contribution to dq is
 // independent and the partials just SUM. No log-sum-exp merge, and no atomics -
 // the merge is a plain deterministic reduction.
-template <typename scalar_t, int PER_LANE, int GROUP>
+// REGISTER-QUERY TILE for the register dQ split (as SWA_REG_FWD_RT): one group
+// handles RT register queries, each key's K/V read once per tile.
+#ifndef SWA_REG_DQ_RT
+#define SWA_REG_DQ_RT 4
+#endif
+template <typename scalar_t, int PER_LANE, int GROUP, int RT = SWA_REG_DQ_RT>
 __global__ void backward_dq_registers_split_kernel(
     const scalar_t* __restrict__ grad_output_ptr,
     const scalar_t* __restrict__ q_ptr, const scalar_t* __restrict__ k_ptr,
@@ -2041,64 +2051,103 @@ __global__ void backward_dq_registers_split_kernel(
     typename swa_acc<scalar_t>::type* __restrict__ partial_dq,
     int batch_size, int heads, int seq_len, int head_dim,
     int head_stride, int row_stride,
-    int num_registers, int num_splits) {
+    int num_registers, int num_splits, int k_limit) {
 
     SWA_G_PREAMBLE();
 
     const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
     const int group_id = thread_id / GROUP;
+    const int rtiles = (num_registers + RT - 1) / RT;
     const int64_t total_groups =
-        static_cast<int64_t>(batch_size) * heads * num_registers * num_splits;
+        static_cast<int64_t>(batch_size) * heads * rtiles * num_splits;
     if (group_id >= total_groups) return;
 
     const int lane = thread_id % GROUP;
     const int off = lane * PER_LANE;
 
     const int split_idx = group_id % num_splits;
-    const int slot = group_id / num_splits;
-    const int query_idx = slot % num_registers;
-    const int batch_head_idx = slot / num_registers;
+    const int tslot = group_id / num_splits;            // bh * rtiles + rtile
+    const int q0 = (tslot % rtiles) * RT;
+    const int nr = min(RT, num_registers - q0);
+    const int batch_head_idx = tslot / rtiles;
     // Addressed by stride (see swa_row_base). L and D stay row-indexed
     // ([batch, heads, seq]) via batch_head_idx.
     const size_t row_base = swa_row_base(batch_head_idx, heads, seq_len,
                                         head_dim, head_stride);
 
-    const acc_t* l_i = l_ptr + (batch_head_idx * seq_len + query_idx) * 2;
-    acc_t max_logit, l_sum;
-    swa_l_load2(l_i, (size_t)0, max_logit, l_sum);
-    // Uniform across the group, so this cannot strand lanes in a later shuffle.
-    // partial_dq is allocated zeroed, so returning here contributes nothing.
-    if (l_sum == 0.0 || isinf(max_logit)) return;
-
-    const acc_t exp_sum_inv = static_cast<acc_t>(1.0f) / l_sum;
-    const acc_t d_i = d_ptr[batch_head_idx * seq_len + query_idx];
-
-    const scalar_t* q_g = q_ptr + SWA_ROW(row_base, row_stride, query_idx) + off;
-    const scalar_t* go_g = grad_output_ptr + SWA_ROW(row_base, row_stride, query_idx) + off;
-    const vec_t q_reg = SWA_VEC_LD(q_g);
-    const vec_t go_reg = SWA_VEC_LD(go_g);
-
-    acc_t dq_acc[PER_LANE];
+    // Per register query of the tile: softmax stats, q, dO. A query that attended
+    // nothing (or a slot past num_registers) gets inv = 0, so p = dS = 0 and it
+    // adds nothing (partial_dq is allocated zeroed). No early return: the group's
+    // other queries still need every lane for the shuffles.
+    vec_t q_reg[RT], go_reg[RT];
+    acc_t mlog[RT], inv[RT], dd[RT];
     #pragma unroll
-    for (int t = 0; t < PER_LANE; ++t) dq_acc[t] = 0.0;
+    for (int j = 0; j < RT; ++j) {
+        const int qj = q0 + (j < nr ? j : 0);
+        acc_t ml, ls;
+        swa_l_load2(l_ptr + (batch_head_idx * seq_len + qj) * 2, (size_t)0, ml, ls);
+        const bool live = j < nr && !(ls == 0.0 || isinf(ml));
+        mlog[j] = live ? ml : static_cast<acc_t>(0.0f);
+        inv[j]  = live ? static_cast<acc_t>(1.0f) / ls : static_cast<acc_t>(0.0f);
+        dd[j]   = d_ptr[batch_head_idx * seq_len + qj];
+        q_reg[j]  = SWA_VEC_LD(q_ptr + SWA_ROW(row_base, row_stride, qj) + off);
+        go_reg[j] = SWA_VEC_LD(grad_output_ptr + SWA_ROW(row_base, row_stride, qj) + off);
+    }
 
-    const int chunk = (seq_len + num_splits - 1) / num_splits;
+    acc_t dq_acc[RT][PER_LANE];
+    #pragma unroll
+    for (int j = 0; j < RT; ++j)
+        #pragma unroll
+        for (int t = 0; t < PER_LANE; ++t) dq_acc[j][t] = 0.0;
+
+    // Keys [0, k_limit): seq_len, or num_registers when the spatial keys' part is
+    // fused into the dKV kernel (fuse_reg_dq).
+    const int chunk = (k_limit + num_splits - 1) / num_splits;
     const int key_begin = split_idx * chunk;
     int key_end = key_begin + chunk;
-    if (key_end > seq_len) key_end = seq_len;
+    if (key_end > k_limit) key_end = k_limit;
 
     for (int key_idx = key_begin; key_idx < key_end; ++key_idx) {
         const vec_t _k = SWA_VEC_LD(k_ptr + SWA_ROW(row_base, row_stride, key_idx) + off);
         const vec_t _v = SWA_VEC_LD(v_ptr + SWA_ROW(row_base, row_stride, key_idx) + off);
-        SWA_G_SCORE_AND_DS(q_reg, go_reg, _k, _v, _p, _ds)
+        red_t _s[RT], _dp[RT];
         #pragma unroll
-        for (int _t = 0; _t < PER_LANE; ++_t)
-            dq_acc[_t] += _ds * static_cast<acc_t>(_k[_t]);
+        for (int j = 0; j < RT; ++j) {
+            _s[j] = 0; _dp[j] = 0;
+            #pragma unroll
+            for (int _t = 0; _t < PER_LANE; ++_t) {
+                _s[j]  += static_cast<red_t>(q_reg[j][_t])  * static_cast<red_t>(_k[_t]);
+                _dp[j] += static_cast<red_t>(go_reg[j][_t]) * static_cast<red_t>(_v[_t]);
+            }
+        }
+        #pragma unroll
+        for (int _m = GROUP / 2; _m > 0; _m >>= 1)
+            #pragma unroll
+            for (int j = 0; j < RT; ++j) {
+                _s[j]  += __shfl_xor_sync(group_mask, _s[j], _m);
+                _dp[j] += __shfl_xor_sync(group_mask, _dp[j], _m);
+            }
+        #pragma unroll
+        for (int j = 0; j < RT; ++j) {
+            // inv == 0 marks a dead query: skip exp (it could overflow to inf; inf * 0 = NaN).
+            const acc_t _p  = (inv[j] != static_cast<acc_t>(0.0f))
+                ? exp(static_cast<acc_t>(_s[j]) * scale - mlog[j]) * inv[j] : static_cast<acc_t>(0.0f);
+            const acc_t _ds = _p * (static_cast<acc_t>(_dp[j]) - dd[j]) * scale;
+            #pragma unroll
+            for (int _t = 0; _t < PER_LANE; ++_t)
+                dq_acc[j][_t] += _ds * static_cast<acc_t>(_k[_t]);
+        }
     }
 
-    acc_t* pdq = partial_dq + static_cast<int64_t>(group_id) * head_dim + off;
     #pragma unroll
-    for (int t = 0; t < PER_LANE; ++t) pdq[t] = dq_acc[t];
+    for (int j = 0; j < RT; ++j) {
+        if (j >= nr) break;
+        const int64_t prow = (static_cast<int64_t>(batch_head_idx) * num_registers + q0 + j)
+                             * num_splits + split_idx;
+        acc_t* pdq = partial_dq + prow * head_dim + off;
+        #pragma unroll
+        for (int t = 0; t < PER_LANE; ++t) pdq[t] = dq_acc[j][t];
+    }
 }
 
 template <typename scalar_t>
@@ -2107,7 +2156,8 @@ __global__ void merge_register_dq_kernel(
     scalar_t* __restrict__ grad_q_ptr,
     int batch_size, int heads, int seq_len, int head_dim,
     int head_stride, int row_stride,
-    int num_registers, int num_splits) {
+    int num_registers, int num_splits,
+    const float* __restrict__ fused_slots = nullptr, int nslots = 0) {
 
     using acc_t = typename swa_acc<scalar_t>::type;
 
@@ -2127,6 +2177,10 @@ __global__ void merge_register_dq_kernel(
     acc_t s = 0.0;
     for (int i = 0; i < num_splits; ++i)
         s += partial_dq[(base + i) * head_dim + d];
+    // Fused partials (fuse_reg_dq): [bh][slot][register][head_dim].
+    for (int sl = 0; sl < nslots; ++sl)
+        s += fused_slots[(((size_t)batch_head_idx * nslots + sl) * num_registers + query_idx)
+                         * head_dim + d];
 
     grad_q_ptr[SWA_ROW(row_base, row_stride, query_idx) + d] =
         static_cast<scalar_t>(s);
@@ -2229,24 +2283,15 @@ __global__ void backward_dkv_kernel_grouped(
     }
 }
 
-// Keep constants in the accumulator type. Unsuffixed literals otherwise
-// promote fp32 accumulator arithmetic to fp64 in generic CUDA arms.
-#define SWA_G_PREAMBLE_EXPERIMENT(USE_FLOAT_LITERALS)                           \
-    using red_t = typename std::conditional<                                   \
-        std::is_same<scalar_t, double>::value, double, float>::type;            \
-    using acc_t = typename swa_acc<scalar_t>::type;                             \
-    using vec_t = swa_vec<scalar_t, PER_LANE>;                                  \
-    constexpr unsigned _gbits = (GROUP >= 32) ? 0xffffffffu : ((1u << GROUP) - 1u); \
-    const unsigned _liw = threadIdx.x & 31u;                                    \
-    const unsigned group_mask = _gbits << (_liw - _liw % GROUP);                \
-    acc_t scale;                                                                 \
-    if constexpr (USE_FLOAT_LITERALS)                                            \
-        scale = static_cast<acc_t>(1.0f) / sqrt(static_cast<acc_t>(head_dim));   \
-    else                                                                         \
-        scale = 1.0 / sqrt(static_cast<acc_t>(head_dim))
+// REGISTER-KEY TILE: one block handles RT register keys at once, so each query's
+// q, dO, L and D are read ONCE per tile instead of once per register key (with one
+// key per block this kernel was 16-21% of the step at 1D/2D, memory-latency bound,
+// re-reading the whole Q/dO num_registers times). RT=4: step -1.6..-10%, mean -6.0%.
+#ifndef SWA_DKV_REG_RT
+#define SWA_DKV_REG_RT 4
+#endif
 
-template <typename scalar_t, int PER_LANE, int GROUP, bool REDUCE_BLOCK = false,
-          bool FLOAT_LITERALS = false>
+template <typename scalar_t, int PER_LANE, int GROUP, int RT = SWA_DKV_REG_RT>
 __global__ void backward_dkv_registers_kernel_grouped(
     const scalar_t* __restrict__ grad_output_ptr,
     const scalar_t* __restrict__ q_ptr, const scalar_t* __restrict__ k_ptr,
@@ -2257,22 +2302,25 @@ __global__ void backward_dkv_registers_kernel_grouped(
     typename swa_acc<scalar_t>::type* __restrict__ grad_v_ptr,
     int batch_size, int heads, int seq_len, int head_dim,
     int head_stride, int row_stride, int num_registers, int q_splits,
-    int grad_seq_len) {
+    int grad_seq_len, int q_limit) {
 
-    SWA_G_PREAMBLE_EXPERIMENT(FLOAT_LITERALS);
+    SWA_G_PREAMBLE();
 
     // SPLIT OVER THE QUERY RANGE: otherwise the grid is only
     // batch*heads*num_registers blocks, each serially scanning all seq_len
     // queries. No merge kernel is needed: the epilogue accumulates with
     // ATOMIC_ADD_ACC, so the partial sums of each split add into the same buffer.
+    // Grid: batch*heads * ceil(num_registers / RT) * q_splits.
+    const int rtiles  = (num_registers + RT - 1) / RT;
     const int split   = blockIdx.x % q_splits;
-    const int slot    = blockIdx.x / q_splits;
-    const int batch_head_idx = slot / num_registers;
+    const int slot    = blockIdx.x / q_splits;           // bh * rtiles + rtile
+    const int batch_head_idx = slot / rtiles;
     // Addressed by stride (see swa_row_base). L and D stay row-indexed
     // ([batch, heads, seq]) via batch_head_idx.
     const size_t row_base = swa_row_base(batch_head_idx, heads, seq_len,
                                         head_dim, head_stride);
-    const int key_idx = slot % num_registers;
+    const int key0 = (slot % rtiles) * RT;               // first register key of the tile
+    const int nr   = min(RT, num_registers - key0);      // keys in this tile (<= RT)
     if (batch_head_idx >= batch_size * heads) return;
 
     const int lane = threadIdx.x % GROUP;
@@ -2280,92 +2328,69 @@ __global__ void backward_dkv_registers_kernel_grouped(
     const int groups_per_block = blockDim.x / GROUP;
     const int off = lane * PER_LANE;
 
-    const scalar_t* k_g = k_ptr + SWA_ROW(row_base, row_stride, key_idx) + off;
-    const scalar_t* v_g = v_ptr + SWA_ROW(row_base, row_stride, key_idx) + off;
-
-    const vec_t k_reg = SWA_VEC_LD(k_g);
-    const vec_t v_reg = SWA_VEC_LD(v_g);
-    acc_t dk_acc[PER_LANE], dv_acc[PER_LANE];
+    vec_t k_reg[RT], v_reg[RT];
+    acc_t dk_acc[RT][PER_LANE], dv_acc[RT][PER_LANE];
     #pragma unroll
-    for (int t = 0; t < PER_LANE; ++t) {
-        dk_acc[t] = 0.0;
-        dv_acc[t] = 0.0;
+    for (int j = 0; j < RT; ++j) {
+        // A tile past num_registers re-reads the tile's first key (always valid)
+        // and its result is never stored.
+        const int kj = key0 + (j < nr ? j : 0);
+        k_reg[j] = SWA_VEC_LD(k_ptr + SWA_ROW(row_base, row_stride, kj) + off);
+        v_reg[j] = SWA_VEC_LD(v_ptr + SWA_ROW(row_base, row_stride, kj) + off);
+        #pragma unroll
+        for (int t = 0; t < PER_LANE; ++t) {
+            dk_acc[j][t] = 0.0;
+            dv_acc[j][t] = 0.0;
+        }
     }
 
     // Every query attends every register key. Each split owns a contiguous slice
     // of the query range; groups stride within it. All lanes of a group share
     // group_in_block, so they take the same number of iterations and stay
     // converged for the shuffles.
-    const int q_per_split = (seq_len + q_splits - 1) / q_splits;
+    // Queries [0, q_limit): seq_len, or num_registers when the spatial queries'
+    // part is fused into the dQ kernel (fuse_reg_dkv).
+    const int q_per_split = (q_limit + q_splits - 1) / q_splits;
     const int q_begin = split * q_per_split;
-    const int q_end   = min(seq_len, q_begin + q_per_split);
+    const int q_end   = min(q_limit, q_begin + q_per_split);
     for (int query_idx = q_begin + group_in_block; query_idx < q_end;
          query_idx += groups_per_block) {
         const acc_t* _l = l_ptr + (batch_head_idx * seq_len + query_idx) * 2;
         acc_t max_logit, l_sum;
         swa_l_load2(_l, (size_t)0, max_logit, l_sum);
         if (l_sum == 0.0 || isinf(max_logit)) continue;
-        acc_t exp_sum_inv;
-        if constexpr (FLOAT_LITERALS)
-            exp_sum_inv = static_cast<acc_t>(1.0f) / l_sum;
-        else
-            exp_sum_inv = 1.0 / l_sum;
+        // acc_t literal: an unsuffixed 1.0 would make this an fp64 division.
+        const acc_t exp_sum_inv = static_cast<acc_t>(1.0f) / l_sum;
         const acc_t d_i = d_ptr[batch_head_idx * seq_len + query_idx];
         const vec_t _q = SWA_VEC_LD(q_ptr + SWA_ROW(row_base, row_stride, query_idx) + off);
         const vec_t _go = SWA_VEC_LD(grad_output_ptr + SWA_ROW(row_base, row_stride, query_idx) + off);
 
-        SWA_G_SCORE_AND_DS(_q, _go, k_reg, v_reg, _p, _ds)
         #pragma unroll
-        for (int t = 0; t < PER_LANE; ++t) {
-            dk_acc[t] += _ds * static_cast<acc_t>(_q[t]);
-            dv_acc[t] += _p  * static_cast<acc_t>(_go[t]);
+        for (int j = 0; j < RT; ++j) {
+            SWA_G_SCORE_AND_DS(_q, _go, k_reg[j], v_reg[j], _p, _ds)
+            #pragma unroll
+            for (int t = 0; t < PER_LANE; ++t) {
+                dk_acc[j][t] += _ds * static_cast<acc_t>(_q[t]);
+                dv_acc[j][t] += _p  * static_cast<acc_t>(_go[t]);
+            }
         }
     }
 
-    if constexpr (REDUCE_BLOCK) {
-        // Compile-time t indices keep the accumulators in registers. Reduce
-        // equal dimensions across groups within a warp, then across warps.
-        constexpr int HD = PER_LANE * GROUP;
-        constexpr int WARPS = SWA_DKV_REG_THREADS / 32;
-        __shared__ acc_t partial_k[WARPS][HD];
-        __shared__ acc_t partial_v[WARPS][HD];
-        const int warp = threadIdx.x / 32;
-        #pragma unroll
-        for (int t = 0; t < PER_LANE; ++t) {
-            #pragma unroll
-            for (int delta = GROUP; delta < 32; delta *= 2) {
-                dk_acc[t] += __shfl_xor_sync(0xffffffffu, dk_acc[t], delta);
-                dv_acc[t] += __shfl_xor_sync(0xffffffffu, dv_acc[t], delta);
-            }
-            if ((threadIdx.x & 31) < GROUP) {
-                partial_k[warp][off + t] = dk_acc[t];
-                partial_v[warp][off + t] = dv_acc[t];
-            }
-        }
-        __syncthreads();
-        if (threadIdx.x >= GROUP) return;
-        #pragma unroll
-        for (int t = 0; t < PER_LANE; ++t) {
-            dk_acc[t] = partial_k[0][off + t];
-            dv_acc[t] = partial_v[0][off + t];
-            #pragma unroll
-            for (int w = 1; w < WARPS; ++w) {
-                dk_acc[t] += partial_k[w][off + t];
-                dv_acc[t] += partial_v[w][off + t];
-            }
-        }
-    }
     // The full-size path writes [B,S,H,D] fp32 tensors (grad_seq_len=S); the
     // compact path writes [B,R,H,D] (grad_seq_len=R). Input addressing still
     // uses the original seq_len above.
     const size_t grad_row_base = swa_row_base(batch_head_idx, heads, grad_seq_len,
                                               head_dim, head_stride);
-    acc_t* grad_k_j = grad_k_ptr + SWA_ROW(grad_row_base, row_stride, key_idx) + off;
-    acc_t* grad_v_j = grad_v_ptr + SWA_ROW(grad_row_base, row_stride, key_idx) + off;
     #pragma unroll
-    for (int t = 0; t < PER_LANE; ++t) {
-        ATOMIC_ADD_ACC(&grad_k_j[t], dk_acc[t]);
-        ATOMIC_ADD_ACC(&grad_v_j[t], dv_acc[t]);
+    for (int j = 0; j < RT; ++j) {
+        if (j >= nr) break;
+        acc_t* grad_k_j = grad_k_ptr + SWA_ROW(grad_row_base, row_stride, key0 + j) + off;
+        acc_t* grad_v_j = grad_v_ptr + SWA_ROW(grad_row_base, row_stride, key0 + j) + off;
+        #pragma unroll
+        for (int t = 0; t < PER_LANE; ++t) {
+            ATOMIC_ADD_ACC(&grad_k_j[t], dk_acc[j][t]);
+            ATOMIC_ADD_ACC(&grad_v_j[t], dv_acc[j][t]);
+        }
     }
 }
 
@@ -2375,7 +2400,9 @@ __global__ void merge_register_dkv_kernel(
     const typename swa_acc<scalar_t>::type* __restrict__ compact_v,
     scalar_t* __restrict__ grad_k, scalar_t* __restrict__ grad_v,
     int heads, int seq_len, int head_dim, int num_registers,
-    int head_stride, int row_stride) {
+    int head_stride, int row_stride,
+    const float* __restrict__ slots_k = nullptr, const float* __restrict__ slots_v = nullptr,
+    int nslots = 0) {
     const int batch_head_idx = blockIdx.x / num_registers;
     const int key_idx = blockIdx.x % num_registers;
     const int d = threadIdx.x;
@@ -2386,8 +2413,16 @@ __global__ void merge_register_dkv_kernel(
     const size_t row_base = swa_row_base(batch_head_idx, heads, seq_len,
                                          head_dim, head_stride);
     const size_t dst = SWA_ROW(row_base, row_stride, key_idx) + d;
-    grad_k[dst] = static_cast<scalar_t>(compact_k[src]);
-    grad_v[dst] = static_cast<scalar_t>(compact_v[src]);
+    auto gk = compact_k[src], gv = compact_v[src];
+    // Fused partials (fuse_reg_dkv): [bh][slot][register][head_dim].
+    for (int sl = 0; sl < nslots; ++sl) {
+        const size_t o = (((size_t)batch_head_idx * nslots + sl) * num_registers + key_idx)
+                         * head_dim + d;
+        gk += slots_k[o];
+        gv += slots_v[o];
+    }
+    grad_k[dst] = static_cast<scalar_t>(gk);
+    grad_v[dst] = static_cast<scalar_t>(gv);
 }
 
 // C++ dispatcher for backward pass
@@ -2430,8 +2465,9 @@ std::vector<at::Tensor> swa_backward_typed(
     // that attended nothing, and the dkv kernels only launch when there is at
     // least one key of that kind.
     auto opts = q.options();
-    // See the forward. grad_q is fully written by the dQ kernel for every row
-    // with qrows >= 0; rows past the grid edge have no tensor row.
+    // grad_q needs no zero fill without registers: every query then attends at
+    // least itself, so the dQ kernels write every row (the scalar/grouped ones skip
+    // a row only for non-finite scores).
     const bool skip_zero_fill = num_registers == 0;
     auto grad_q_reshaped = skip_zero_fill
                 ? at::empty({batch_size, seq_len, heads, head_dim}, opts)
@@ -2443,10 +2479,10 @@ std::vector<at::Tensor> swa_backward_typed(
     // grad_k/grad_v need fp32 only for the register keys' ATOMIC_ADD_ACC. Sequence
     // keys are stored exactly once by a key-parallel kernel, so they go straight
     // into scalar_t buffers; register-key rows get a compact fp32 buffer
-    // (see swa_grad_dst).
-    const bool compact_register_grads = num_registers > 0
-        && swa_use_grouped(head_dim)
-        && swa_env_int("SWA_REG_GRAD_COMPACT", 1, 0, 1) != 0;
+    // (see swa_grad_dst). The grouped register kernel writes that compact layout;
+    // the thread-per-key fallback (head_dims without a grouped instantiation)
+    // accumulates into full-sequence fp32 buffers instead.
+    const bool compact_register_grads = num_registers > 0 && swa_use_grouped(head_dim);
     const bool narrow_grads = (num_registers == 0) || compact_register_grads;
     auto gbuf_opts = opts.dtype(narrow_grads ? q.scalar_type() : gacc_dtype);
     auto grad_k_reshaped = compact_register_grads
@@ -2592,30 +2628,22 @@ std::vector<at::Tensor> swa_backward_typed(
     const bool use_bdkv_reg = use_reg_common && swa_mma_reg_dkv_head_dim_ok(head_dim);
 
     int mma_tiles_per_row = 0, mma_tiles_total = 0;
-    // dQ uses the independent-warp tile; dKV is key-parallel and has its own TP
-    // geometry below.
+    // WMMA kernels and the per-warp register dQ use independent 1x16 tiles
+    // (mma_tiles_*). The register dQ (ranks 2-6) and dKV kernels use TPxTL tiles
+    // with their own grids: TP rows on the second-to-last axis x 16/TP on the last.
+    // The tile only dilates the last two axes, so the geometry is rank-independent.
+    // dQ: TP=4 (beat 2 and 8). dKV: TP=4 (beat 1 and 8); rank 1 has no
+    // second-to-last axis, so its dKV key tile is the 1x16 strip (TP=1).
+    // SWA_LAUNCH_BDQ_REG / SWA_LAUNCH_BDKV_REG instantiate exactly these.
+    const bool bdq_tp_tile = swa_kernel_arm == SwaKernelArm::kRank2
+        || swa_kernel_arm == SwaKernelArm::kRank3 || swa_kernel_arm == SwaKernelArm::kRank4
+        || swa_kernel_arm == SwaKernelArm::kRank5 || swa_kernel_arm == SwaKernelArm::kRank6;
+    constexpr int bdq_tp = 4;
+    const int bdkv_tp = (num_spatial_dims >= 2) ? 4 : 1;
     int bdkv_tiles_per_row = 0, bdkv_prev_blocks = 1;
     int64_t bdkv_tiles_total = 0;
-    // dQ's own TPxTL tile (ranks 2-6): TP=4 by default, independent of dKV's TP.
-    // SWA_MMA_BDQ_TP selects 2/4/8. The tile only dilates the last two axes, so
-    // the geometry is rank-independent.
     int bdq_tp_tiles_per_row = 0, bdq_tp_prev_blocks = 1;
     int64_t bdq_tp_tiles_total = 0;
-    static const int bdq_tp_env = swa_env_int("SWA_MMA_BDQ_TP", 4, 2, 8);
-    int bdq_tp = bdq_tp_env;
-    if (bdq_tp != 2 && bdq_tp != 4 && bdq_tp != 8) bdq_tp = 4;
-    // dQ's volumetric DL tile (rank 3/4 only, same SWA_MMA_DL knob as the
-    // forward; see backward_dq_kernel_mma_reg_tp_dl).
-    bool use_bdq_dl = false;
-    int bdq_depth_blocks = 1, bdq_tp_tiles_total_dl_perbh = 0, bdq_warps_dl = 0;
-    int64_t bdq_blocks_dl = 0; size_t bdq_smem_dl = 0;
-    // dKV has its own TP control (SWA_MMA_BDKV_TP). The TP=4/8 arms keep the
-    // prev-axis mask because their key tile spans more than one row.
-    static const int bdkv_tp_env = swa_env_int("SWA_MMA_BDKV_TP", 4, 1, 8);
-    // Narrow spatial dK/dV staging offsets when every element offset in the
-    // logical tensor fits signed int. Keep 64-bit addressing for larger tensors.
-    int bdkv_tp = bdkv_tp_env;
-    if (bdkv_tp != 1 && bdkv_tp != 4 && bdkv_tp != 8) bdkv_tp = 1;
     int bdq_warps = 0, bdkv_warps = 0;
     int64_t bdq_blocks = 0, bdkv_blocks = 0;
     size_t bdq_smem = 0, bdkv_smem = 0;
@@ -2625,21 +2653,16 @@ std::vector<at::Tensor> swa_backward_typed(
         for (auto d : effective_spatial_dims) n_spatial *= (int)d;
         mma_tiles_per_row = (G_last + SWA_MMA_TILE - 1) / SWA_MMA_TILE;
         mma_tiles_total = mma_tiles_per_row * (n_spatial / G_last);
-        // Rank 1 has no second-to-last axis for dKV's TP=4 tile.
-        if (num_spatial_dims < 2) bdkv_tp = 1;
         {
             const int G_prev = (num_spatial_dims >= 2)
                              ? (int)effective_spatial_dims[num_spatial_dims - 2] : 1;
             const int64_t outer = (int64_t)n_spatial / G_last / G_prev;
-            // dKV's key-parallel tile spans BDKV_TP rows.
             const int dkv_tl = SWA_MMA_TILE / bdkv_tp;
             bdkv_tiles_per_row = (G_last + dkv_tl - 1) / dkv_tl;
             bdkv_prev_blocks   = (G_prev + bdkv_tp - 1) / bdkv_tp;
             bdkv_tiles_total   = (int64_t)bdkv_tiles_per_row * bdkv_prev_blocks * outer;
         }
-        if (swa_kernel_arm == SwaKernelArm::kRank2 || swa_kernel_arm == SwaKernelArm::kRank3
-            || swa_kernel_arm == SwaKernelArm::kRank4 || swa_kernel_arm == SwaKernelArm::kRank5
-            || swa_kernel_arm == SwaKernelArm::kRank6) {
+        if (bdq_tp_tile) {
             const int G_prev = (int)effective_spatial_dims[num_spatial_dims - 2];
             const int64_t outer = (int64_t)n_spatial / G_last / G_prev;
             const int dq_tl = SWA_MMA_TILE / bdq_tp;
@@ -2647,69 +2670,40 @@ std::vector<at::Tensor> swa_backward_typed(
             bdq_tp_prev_blocks   = (G_prev + bdq_tp - 1) / bdq_tp;
             bdq_tp_tiles_total   = (int64_t)bdq_tp_tiles_per_row * bdq_tp_prev_blocks * outer;
         }
-        // Accepts 3 so SWA_MMA_DL=3 (forward, rank 3) does not disable dQ's DL=2;
-        // dQ itself caps at 2. NOT `static`, same as the forward's mma_dl_env.
-        const int bdq_dl_env = swa_env_int("SWA_MMA_DL", 1, 1, 3);
-        const int bdq_dl = (bdq_dl_env >= 2) ? 2 : 1;
-        if (use_bdq_reg && bdq_dl > 1 && head_dim == 64 && bdq_tp == 4
-            && (swa_kernel_arm == SwaKernelArm::kRank3 || swa_kernel_arm == SwaKernelArm::kRank4)) {
-            const int depth_ax = num_spatial_dims - 3;
-            const int G_depth = (int)effective_spatial_dims[depth_ax];
-            const int G_prev2 = (int)effective_spatial_dims[num_spatial_dims - 2];
-            bdq_depth_blocks = (G_depth + bdq_dl - 1) / bdq_dl;
-            const int outer_rest = n_spatial / (G_last * G_prev2 * G_depth);
-            bdq_tp_tiles_total_dl_perbh = (int)((int64_t)outer_rest * bdq_depth_blocks
-                                               * bdq_tp_prev_blocks * bdq_tp_tiles_per_row);
-            const size_t dq_per_warp_dl = swa_mma_bdq_reg_smem_dl(head_dim, bdq_dl);
-            bdq_warps_dl = swa_mma_warps_per_block(dq_per_warp_dl);
-            bdq_smem_dl  = dq_per_warp_dl * bdq_warps_dl;
-                // Same 48 KB static-limit fallback as the forward's DL gate.
-            if (bdq_smem_dl <= 49152) {
-                use_bdq_dl = true;
-                const int64_t dl_need = (int64_t)batch_size * heads * bdq_tp_tiles_total_dl_perbh;
-                bdq_blocks_dl = (dl_need + bdq_warps_dl - 1) / bdq_warps_dl;
-            }
-        }
+        // The pipelined dKV kernel needs a second Q/dO buffer per warp, but only on
+        // the specialized ranks (the generic walk, ranks 7/8, keeps the single-buffer
+        // layout) and only on SWA_DKV_PIPE_MIN_ARCH+. The host size must be >= the
+        // kernel's per-warp stride. The kernel checks __CUDA_ARCH__, which can only
+        // be >= the minimum on such a device; the other mismatch (a newer GPU running
+        // PTX built for an older arch) over-allocates, which is safe.
+        const bool dkv_pipe = swa_kernel_arm != SwaKernelArm::kGeneric &&
+                              swa_device_arch_x100() >= SWA_DKV_PIPE_MIN_ARCH;
         const size_t dq_per_warp  = use_bdq_reg  ? swa_mma_bdq_reg_smem(head_dim)
                                                  : swa_mma_bdq_smem(head_dim);
-        const size_t dkv_per_warp = use_bdkv_reg ? swa_mma_bdkv_reg_smem(head_dim)
+        const size_t dkv_per_warp = use_bdkv_reg ? swa_mma_bdkv_reg_smem(head_dim, dkv_pipe)
                                                  : swa_mma_bdkv_smem(head_dim);
         bdq_warps  = swa_mma_warps_per_block(dq_per_warp);
         bdkv_warps = swa_mma_warps_per_block(dkv_per_warp);
         bdq_smem  = dq_per_warp  * bdq_warps;
         bdkv_smem = dkv_per_warp * bdkv_warps;
-        const int64_t need = (int64_t)batch_size * heads * mma_tiles_total;
-        if (use_bdq_reg) {
-            bdq_warps  = swa_mma_warps_per_block(dq_per_warp);
-            bdq_smem   = dq_per_warp * bdq_warps;
-            if ((swa_kernel_arm == SwaKernelArm::kRank2 || swa_kernel_arm == SwaKernelArm::kRank3
-                 || swa_kernel_arm == SwaKernelArm::kRank4 || swa_kernel_arm == SwaKernelArm::kRank5
-                 || swa_kernel_arm == SwaKernelArm::kRank6)
-                && (head_dim == 64 || head_dim == 32 || head_dim == 16 || head_dim == 128)) {
-                // TPxTL tiles: the grid is bdq_tp_tiles_total, NOT mma_tiles_total.
-                // The head_dim condition must match SWA_LAUNCH_BDQ_REG's dispatch
-                // (16/32/64/128), or the grid is sized for the wrong tile space.
-                const int64_t tp_need = (int64_t)batch_size * heads * bdq_tp_tiles_total;
-                bdq_blocks = (tp_need + bdq_warps - 1) / bdq_warps;
-            } else {
-                // Per-warp packing: independent 1x16 tiles (no TP), so the grid is
-                // mma_tiles_total, NOT the TP-sized bdkv_*/bdq_tp_*.
-                const int64_t pw_need = (int64_t)batch_size * heads * mma_tiles_total;
-                bdq_blocks = (pw_need + bdq_warps - 1) / bdq_warps;
-            }
-        } else {
-            bdq_blocks = (need + bdq_warps - 1) / bdq_warps;
-        }
+        // The register dQ launches the TPxTL kernel exactly when bdq_tp_tile
+        // (SWA_LAUNCH_BDQ_REG), whose grid is bdq_tp_tiles_total; every other dQ
+        // kernel uses the 1x16 grid.
+        const int64_t dq_need = (use_bdq_reg && bdq_tp_tile)
+                              ? (int64_t)batch_size * heads * bdq_tp_tiles_total
+                              : (int64_t)batch_size * heads * mma_tiles_total;
+        bdq_blocks = (dq_need + bdq_warps - 1) / bdq_warps;
         const int64_t dkv_need = use_bdkv_reg
-                               ? (int64_t)batch_size * heads * bdkv_tiles_total : need;
+                               ? (int64_t)batch_size * heads * bdkv_tiles_total
+                               : (int64_t)batch_size * heads * mma_tiles_total;
         bdkv_blocks = (dkv_need + bdkv_warps - 1) / bdkv_warps;
     }
 
-// The per-warp dQ kernel requires the 1x16 mma_tiles_* grid. Its accumulator
-// head dimension is compile-time constant so it stays in registers. No RANK4+
-// arm here: those route to the TPxTL kernel below.
-#define SWA_LAUNCH_BDQ_REG_PERWARP_RANK(HDV, R1, R2, R3)                             \
-    backward_dq_kernel_mma_reg_perwarp<scalar_t, HDV, R1, R2, R3>                    \
+// Per-warp register dQ (1x16 strip, mma_tiles_* grid): rank 1 (RANK1) and the
+// generic ranks 7/8. The head dimension is a compile-time constant so the
+// accumulator stays in registers.
+#define SWA_LAUNCH_BDQ_REG_PERWARP(HDV, R1)                                          \
+    backward_dq_kernel_mma_reg_perwarp<scalar_t, HDV, R1>                            \
         <<<(unsigned)bdq_blocks, (unsigned)(32 * bdq_warps), bdq_smem>>>(             \
         grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(),  \
         k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),            \
@@ -2719,11 +2713,11 @@ std::vector<at::Tensor> swa_backward_typed(
         num_registers, window_size, spatial_dims_ptr, num_spatial_dims,              \
         mma_tiles_per_row, (int)mma_tiles_total)
 
-// TPxTL 2-D query tile (ranks 2-6). The tile only dilates the last two axes, so
-// the same kernel body covers every rank; SWA_MMA_BDQ_TP selects TP=2/4/8.
-// Needs its OWN tile-count grid (bdq_tp_*), never mma_tiles_*/bdkv_*.
-#define SWA_LAUNCH_BDQ_REG_TP_RANK(HDV, TPV, R2, R3, R4, R5, R6)                    \
-    backward_dq_kernel_mma_reg_tp<scalar_t, HDV, TPV, true, R2, R3, R4, R5, R6>     \
+// TPxTL register dQ (ranks 2-6, TP = bdq_tp). The tile only dilates the last two
+// axes, so one kernel body covers every rank. Needs its OWN tile-count grid
+// (bdq_tp_*), never mma_tiles_*/bdkv_*.
+#define SWA_LAUNCH_BDQ_REG_TP(HDV, R2, R3, R4, R5, R6)                              \
+    backward_dq_kernel_mma_reg_tp<scalar_t, HDV, bdq_tp, R2, R3, R4, R5, R6>         \
         <<<(unsigned)bdq_blocks, (unsigned)(32 * bdq_warps), bdq_smem>>>(            \
         grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(), \
         k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),           \
@@ -2731,64 +2725,28 @@ std::vector<at::Tensor> swa_backward_typed(
         grad_q_reshaped.data_ptr<scalar_t>(),                                       \
         batch_size, heads, seq_len, head_dim, head_stride, row_stride,              \
         num_registers, window_size, spatial_dims_ptr, num_spatial_dims,             \
-        bdq_tp_tiles_per_row, (int)bdq_tp_tiles_total, bdq_tp_prev_blocks)
+        bdq_tp_tiles_per_row, (int)bdq_tp_tiles_total, bdq_tp_prev_blocks,          \
+        fuse_reg_dkv ? reg_dk_slots.data_ptr<float>() : nullptr,                    \
+        fuse_reg_dkv ? reg_dv_slots.data_ptr<float>() : nullptr,                    \
+        SWA_REG_DKV_SLOTS)
 
-#define SWA_LAUNCH_BDQ_REG_TP(HDV, R2, R3, R4, R5, R6)                              \
-    do {                                                                            \
-        if (bdq_tp == 2)      { SWA_LAUNCH_BDQ_REG_TP_RANK(HDV, 2, R2, R3, R4, R5, R6); } \
-        else if (bdq_tp == 8) { SWA_LAUNCH_BDQ_REG_TP_RANK(HDV, 8, R2, R3, R4, R5, R6); } \
-        else                  { SWA_LAUNCH_BDQ_REG_TP_RANK(HDV, 4, R2, R3, R4, R5, R6); } \
-    } while (0)
-
-// Volumetric dQ (rank 3/4 only, SWA_MMA_DL=2), dQ's counterpart of
-// SWA_LAUNCH_MMA_REG_DL. use_bdq_dl is only true under the HD64/TP4 gate.
-#define SWA_LAUNCH_BDQ_REG_DL_RANK(R3, R4)                                          \
-    backward_dq_kernel_mma_reg_tp_dl<scalar_t, 64, 4, 2, true, R3, R4>              \
-        <<<(unsigned)bdq_blocks_dl, (unsigned)(32 * bdq_warps_dl), bdq_smem_dl>>>(  \
-        grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(), \
-        k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),           \
-        L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),                  \
-        grad_q_reshaped.data_ptr<scalar_t>(),                                      \
-        batch_size, heads, seq_len, head_dim, head_stride, row_stride,              \
-        num_registers, window_size, spatial_dims_ptr, num_spatial_dims,             \
-        bdq_tp_tiles_per_row, bdq_tp_prev_blocks, bdq_depth_blocks, bdq_tp_tiles_total_dl_perbh)
-
-#define SWA_LAUNCH_BDQ_REG_DL()                                                     \
-    do {                                                                            \
-        if (swa_kernel_arm == SwaKernelArm::kRank3) {                               \
-            SWA_LAUNCH_BDQ_REG_DL_RANK(true, false);                                \
-        } else {                                                                    \
-            SWA_LAUNCH_BDQ_REG_DL_RANK(false, true);                                \
-        }                                                                           \
-    } while (0)
-
+// Must take the TPxTL kernel exactly when bdq_tp_tile (the grid was sized from it).
 #define SWA_LAUNCH_BDQ_REG(HDV)                                                      \
     do {                                                                             \
-        /* head_dim 16/32/64/128 use the TPxTL tile (DL only at 64). Rank 1   */   \
-        /* has no second-to-last axis and always takes the 1x16 per-warp      */   \
-        /* kernel; ranks 5/6 join the TPxTL tile like rank 4.                 */   \
-        if constexpr ((HDV) == 64 || (HDV) == 32 || (HDV) == 16 || (HDV) == 128) {  \
-            if (use_bdq_dl) {                                                        \
-                SWA_LAUNCH_BDQ_REG_DL();                                             \
-            } else if (swa_kernel_arm == SwaKernelArm::kRank1) {                     \
-                SWA_LAUNCH_BDQ_REG_PERWARP_RANK(HDV, true, false, false);            \
-            } else if (swa_kernel_arm == SwaKernelArm::kRank2) {                     \
-                SWA_LAUNCH_BDQ_REG_TP(HDV, true, false, false, false, false);        \
-            } else if (swa_kernel_arm == SwaKernelArm::kRank3) {                     \
-                SWA_LAUNCH_BDQ_REG_TP(HDV, false, true, false, false, false);        \
-            } else if (swa_kernel_arm == SwaKernelArm::kRank4) {                     \
-                SWA_LAUNCH_BDQ_REG_TP(HDV, false, false, true, false, false);        \
-            } else if (swa_kernel_arm == SwaKernelArm::kRank5) {                     \
-                SWA_LAUNCH_BDQ_REG_TP(HDV, false, false, false, true, false);        \
-            } else if (swa_kernel_arm == SwaKernelArm::kRank6) {                     \
-                SWA_LAUNCH_BDQ_REG_TP(HDV, false, false, false, false, true);        \
-            } else {                                                                 \
-                SWA_LAUNCH_BDQ_REG_PERWARP_RANK(HDV, false, false, false);           \
-            }                                                                        \
-        } else if (swa_kernel_arm == SwaKernelArm::kRank1) {                         \
-            SWA_LAUNCH_BDQ_REG_PERWARP_RANK(HDV, true, false, false);                \
+        if (swa_kernel_arm == SwaKernelArm::kRank1) {                                \
+            SWA_LAUNCH_BDQ_REG_PERWARP(HDV, true);                                   \
+        } else if (swa_kernel_arm == SwaKernelArm::kRank2) {                         \
+            SWA_LAUNCH_BDQ_REG_TP(HDV, true, false, false, false, false);            \
+        } else if (swa_kernel_arm == SwaKernelArm::kRank3) {                         \
+            SWA_LAUNCH_BDQ_REG_TP(HDV, false, true, false, false, false);            \
+        } else if (swa_kernel_arm == SwaKernelArm::kRank4) {                         \
+            SWA_LAUNCH_BDQ_REG_TP(HDV, false, false, true, false, false);            \
+        } else if (swa_kernel_arm == SwaKernelArm::kRank5) {                         \
+            SWA_LAUNCH_BDQ_REG_TP(HDV, false, false, false, true, false);            \
+        } else if (swa_kernel_arm == SwaKernelArm::kRank6) {                         \
+            SWA_LAUNCH_BDQ_REG_TP(HDV, false, false, false, false, true);            \
         } else {                                                                     \
-            SWA_LAUNCH_BDQ_REG_PERWARP_RANK(HDV, false, false, false);               \
+            SWA_LAUNCH_BDQ_REG_PERWARP(HDV, false);                                  \
         }                                                                            \
     } while (0)
 
@@ -2796,83 +2754,90 @@ std::vector<at::Tensor> swa_backward_typed(
             grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(), \
             k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),        \
             L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),               \
-            gk_dst, gv_dst, \
-            batch_size, heads, seq_len, head_dim, head_stride, row_stride,                                    \
+            gk_dst, gv_dst,                                                          \
+            batch_size, heads, seq_len, head_dim, head_stride, row_stride,           \
             num_registers, window_size, spatial_dims_ptr, num_spatial_dims,          \
-            bdkv_tiles_per_row, (int)bdkv_tiles_total, bdkv_prev_blocks
+            bdkv_tiles_per_row, (int)bdkv_tiles_total, bdkv_prev_blocks,             \
+            fuse_reg_dq ? reg_dq_slots.data_ptr<float>() : nullptr, SWA_REG_DKV_SLOTS
 
-#define SWA_LAUNCH_BDKV_REG_TP(HDV, TPV, PMV)                                        \
-    backward_dkv_kernel_mma_reg<scalar_t, HDV, TPV, PMV>                             \
+#define SWA_LAUNCH_BDKV_REG_K(HDV, TPV, I32, R1, R2, R3, R4, R5, R6)                \
+    backward_dkv_kernel_mma_reg<scalar_t, HDV, TPV, I32, R1, R2, R3, R4, R5, R6>     \
         <<<(unsigned)bdkv_blocks, (unsigned)(32 * bdkv_warps), bdkv_smem>>>(SWA_BDKV_REG_ARGS)
 
-// RANK2-6 walk specialization, plain (no INDEX32/STORE2), for any HDV at TP=4/8.
-// PREV_MASK is always true: at TP=4/8 the key tile spans more than one row of the
-// prev axis. Boolean order follows backward_dkv_kernel_mma_reg's template.
-#define SWA_LAUNCH_BDKV_REG_RANK(HDV, TPV, R2, R3, R4, R5, R6)                      \
-    backward_dkv_kernel_mma_reg<scalar_t, HDV, TPV, true, false, R2, R3, R4, true, false, R5, R6> \
-        <<<(unsigned)bdkv_blocks, (unsigned)(32 * bdkv_warps), bdkv_smem>>>(SWA_BDKV_REG_ARGS)
-
-#define SWA_LAUNCH_BDKV_REG_RANK_TP(HDV, R2, R3, R4, R5, R6)                        \
-    do {                                                                            \
-        if (bdkv_tp == 8) { SWA_LAUNCH_BDKV_REG_RANK(HDV, 8, R2, R3, R4, R5, R6); } \
-        else              { SWA_LAUNCH_BDKV_REG_RANK(HDV, 4, R2, R3, R4, R5, R6); } \
-    } while (0)
-
-// bdkv_tp selects TP=4 vs TP=8 (never 1: see the gate at the call site). Both
-// keep PREV_MASK on.
-#define SWA_LAUNCH_BDKV_REG_INDEX32_RANK_S2(R2, R3, R4, S2, R5, R6)                 \
-    do {                                                                            \
-        if (bdkv_tp == 8) {                                                         \
-            backward_dkv_kernel_mma_reg<scalar_t, 64, 8, true, true, R2, R3, R4, S2, false, R5, R6>\
-                <<<(unsigned)bdkv_blocks, (unsigned)(32 * bdkv_warps), bdkv_smem>>>(SWA_BDKV_REG_ARGS); \
-        } else {                                                                    \
-            backward_dkv_kernel_mma_reg<scalar_t, 64, 4, true, true, R2, R3, R4, S2, false, R5, R6>\
-                <<<(unsigned)bdkv_blocks, (unsigned)(32 * bdkv_warps), bdkv_smem>>>(SWA_BDKV_REG_ARGS); \
-        }                                                                            \
-    } while (0)
-
-#define SWA_LAUNCH_BDKV_REG_INDEX32_RANK(R2, R3, R4, R5, R6)                        \
-    SWA_LAUNCH_BDKV_REG_INDEX32_RANK_S2(R2, R3, R4, true, R5, R6)
-
-// HD64 dKV with INDEX32/STORE2. SWA_DKV_STORE2 (rank 2 only, default on) can turn
-// off the paired store; read per call (not `static`) so it can change within a
-// process. Ranks 3-6 always use STORE2.
-#define SWA_LAUNCH_BDKV_REG_INDEX32()                                                \
+// Ranks 2-6 (compile-time walk) and the generic ranks 7/8, all at TP=4.
+#define SWA_LAUNCH_BDKV_REG_TP4(HDV, I32)                                            \
     do {                                                                             \
         if (swa_kernel_arm == SwaKernelArm::kRank2) {                                \
-            const int dkv_store2_env = swa_env_int("SWA_DKV_STORE2", 1, 0, 1);       \
-            if (dkv_store2_env != 0) {                                               \
-                SWA_LAUNCH_BDKV_REG_INDEX32_RANK_S2(true, false, false, true, false, false); \
-            } else {                                                                 \
-                SWA_LAUNCH_BDKV_REG_INDEX32_RANK_S2(true, false, false, false, false, false); \
-            }                                                                        \
+            SWA_LAUNCH_BDKV_REG_K(HDV, 4, I32, false, true, false, false, false, false); \
         } else if (swa_kernel_arm == SwaKernelArm::kRank3) {                         \
-            SWA_LAUNCH_BDKV_REG_INDEX32_RANK(false, true, false, false, false);      \
+            SWA_LAUNCH_BDKV_REG_K(HDV, 4, I32, false, false, true, false, false, false); \
         } else if (swa_kernel_arm == SwaKernelArm::kRank4) {                         \
-            SWA_LAUNCH_BDKV_REG_INDEX32_RANK(false, false, true, false, false);      \
+            SWA_LAUNCH_BDKV_REG_K(HDV, 4, I32, false, false, false, true, false, false); \
         } else if (swa_kernel_arm == SwaKernelArm::kRank5) {                         \
-            SWA_LAUNCH_BDKV_REG_INDEX32_RANK(false, false, false, true, false);      \
+            SWA_LAUNCH_BDKV_REG_K(HDV, 4, I32, false, false, false, false, true, false); \
         } else if (swa_kernel_arm == SwaKernelArm::kRank6) {                         \
-            SWA_LAUNCH_BDKV_REG_INDEX32_RANK(false, false, false, false, true);      \
+            SWA_LAUNCH_BDKV_REG_K(HDV, 4, I32, false, false, false, false, false, true); \
         } else {                                                                     \
-            SWA_LAUNCH_BDKV_REG_INDEX32_RANK(false, false, false, false, false);     \
+            SWA_LAUNCH_BDKV_REG_K(HDV, 4, I32, false, false, false, false, false, false); \
         }                                                                            \
     } while (0)
 
-// TP=4/TP=8 must keep the prev-axis mask because their key tile spans more
-// than one row. The mask is vacuous at TP=1. See PREV_MASK in kernel_mma.cuh.
-// Rank 1 forces bdkv_tp=1 (no second-to-last axis), so it always takes the TP=1
-// arm here; other ranks at TP=1 keep the unspecialized walk.
+// Register dK/dV. Must match bdkv_tp, from which the grid was sized: rank 1 takes
+// the 1x16 key strip (TP=1), every other rank the 4x4 tile (TP=4). HD64 uses
+// signed-32 staging offsets (INDEX32) when every element offset of the tensor fits;
+// a larger HD64 tensor falls back to the generic walk (no 64-bit rank-specialized
+// instantiation).
 #define SWA_LAUNCH_BDKV_REG(HDV)                                                     \
     do {                                                                             \
-        if (bdkv_tp == 8)        { SWA_LAUNCH_BDKV_REG_TP(HDV, 8, true); }           \
-        else if (bdkv_tp == 4)   { SWA_LAUNCH_BDKV_REG_TP(HDV, 4, true); }           \
-        else if (swa_kernel_arm == SwaKernelArm::kRank1) {                           \
-            backward_dkv_kernel_mma_reg<scalar_t, HDV, 1, false, false, false, false, false, true, true> \
-                <<<(unsigned)bdkv_blocks, (unsigned)(32 * bdkv_warps), bdkv_smem>>>(SWA_BDKV_REG_ARGS); \
-        }                                                                             \
-        else                     { SWA_LAUNCH_BDKV_REG_TP(HDV, 1, false); }          \
+        if (swa_kernel_arm == SwaKernelArm::kRank1) {                                \
+            SWA_LAUNCH_BDKV_REG_K(HDV, 1, false, true, false, false, false, false, false); \
+        } else if constexpr ((HDV) == 64) {                                          \
+            if ((int64_t)batch_size * seq_len * heads * head_dim <= 0x7fffffffLL) {  \
+                SWA_LAUNCH_BDKV_REG_TP4(64, true);                                   \
+            } else {                                                                 \
+                SWA_LAUNCH_BDKV_REG_K(64, 4, false, false, false, false, false, false, false); \
+            }                                                                        \
+        } else {                                                                     \
+            SWA_LAUNCH_BDKV_REG_TP4(HDV, false);                                     \
+        }                                                                            \
     } while (0)
+
+// Register-token gradients, shared by the tensor-core and grouped paths:
+//   * register KEYS' dK/dV: backward_dkv_registers_kernel_grouped over the query
+//     range [0, dkv_reg_qlimit) (the spatial queries' part is fused into the dQ
+//     kernel when fuse_reg_dkv), atomics into the compact fp32 buffers;
+//   * register QUERIES' dQ: split over key chunks, then summed by the merge (the
+//     dQ kernels skip these queries; the spatial keys' part is fused into the dKV
+//     kernel when fuse_reg_dq).
+#define SWA_LAUNCH_REGISTER_GRADS(PL, GRP)                                           \
+    if (num_registers > 0) {                                                         \
+        backward_dkv_registers_kernel_grouped<scalar_t, PL, GRP>                     \
+            <<<batch_size * heads * ((num_registers + SWA_DKV_REG_RT - 1) / SWA_DKV_REG_RT) \
+               * dkv_reg_splits, SWA_DKV_REG_THREADS>>>(                             \
+            grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(), \
+            k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),        \
+            L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),               \
+            register_grad_k.data_ptr<acc_ptr_t>(), register_grad_v.data_ptr<acc_ptr_t>(), \
+            batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, \
+            dkv_reg_splits, register_grad_seq_len, dkv_reg_qlimit);                  \
+        const int64_t _rthreads = reg_base / num_registers                          \
+            * ((num_registers + SWA_REG_DQ_RT - 1) / SWA_REG_DQ_RT) * reg_splits * (GRP); \
+        const dim3 _rblocks(static_cast<unsigned>((_rthreads + 255) / 256), 1, 1);   \
+        backward_dq_registers_split_kernel<scalar_t, PL, GRP><<<_rblocks, dq_threads>>>( \
+            grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(), \
+            k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),        \
+            L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),               \
+            partial_dq.data_ptr<acc_ptr_t>(),                                        \
+            batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, reg_splits, \
+            fuse_reg_dq ? num_registers : seq_len);                                  \
+        const dim3 _mblocks(static_cast<unsigned>(reg_base), 1, 1);                  \
+        const dim3 _mthreads(static_cast<unsigned>(head_dim), 1, 1);                 \
+        merge_register_dq_kernel<scalar_t><<<_mblocks, _mthreads>>>(                 \
+            partial_dq.data_ptr<acc_ptr_t>(), grad_q_reshaped.data_ptr<scalar_t>(),  \
+            batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, reg_splits, \
+            fuse_reg_dq ? reg_dq_slots.data_ptr<float>() : nullptr,                  \
+            fuse_reg_dq ? SWA_REG_DKV_SLOTS : 0);                                    \
+    }
 
 #define LAUNCH_BACKWARD_MMA(PL, GRP)                                                 \
     if (use_bdq_reg) {                                                               \
@@ -2889,52 +2854,17 @@ std::vector<at::Tensor> swa_backward_typed(
         k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),            \
         L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),                   \
         grad_q_reshaped.data_ptr<scalar_t>(),                                        \
-        batch_size, heads, seq_len, head_dim, head_stride, row_stride,                                        \
+        batch_size, heads, seq_len, head_dim, head_stride, row_stride,               \
         num_registers, window_size, spatial_dims_ptr, num_spatial_dims,              \
         mma_tiles_per_row, mma_tiles_total);                                         \
     if (num_seq_keys > 0) {                                                          \
         if (use_bdkv_reg) {                                                          \
+            /* swa_mma_reg_dkv_head_dim_ok: 16/32/64 only (two accumulators   */    \
+            /* plus tile-resident K/V fragments do not fit at 128).            */    \
             switch (head_dim) {                                                      \
-                case 16:                                                             \
-                    /* RANK2-6 walk specialization at TP=4/8. head_dim 128 */      \
-                    /* never gets here: swa_mma_reg_dkv_head_dim_ok excludes */      \
-                    /* it (too many registers for two accumulators).        */      \
-                    if (bdkv_tp == 4 || bdkv_tp == 8) {                             \
-                        if (swa_kernel_arm == SwaKernelArm::kRank2) {               \
-                            SWA_LAUNCH_BDKV_REG_RANK_TP(16, true, false, false, false, false); \
-                        } else if (swa_kernel_arm == SwaKernelArm::kRank3) {        \
-                            SWA_LAUNCH_BDKV_REG_RANK_TP(16, false, true, false, false, false); \
-                        } else if (swa_kernel_arm == SwaKernelArm::kRank4) {        \
-                            SWA_LAUNCH_BDKV_REG_RANK_TP(16, false, false, true, false, false); \
-                        } else if (swa_kernel_arm == SwaKernelArm::kRank5) {        \
-                            SWA_LAUNCH_BDKV_REG_RANK_TP(16, false, false, false, true, false); \
-                        } else if (swa_kernel_arm == SwaKernelArm::kRank6) {        \
-                            SWA_LAUNCH_BDKV_REG_RANK_TP(16, false, false, false, false, true); \
-                        } else { SWA_LAUNCH_BDKV_REG(16); }                         \
-                    } else { SWA_LAUNCH_BDKV_REG(16); }                             \
-                    break;                                                          \
-                case 32:                                                             \
-                    /* RANK2-6 walk specialization at TP=4/8.               */      \
-                    if (bdkv_tp == 4 || bdkv_tp == 8) {                             \
-                        if (swa_kernel_arm == SwaKernelArm::kRank2) {               \
-                            SWA_LAUNCH_BDKV_REG_RANK_TP(32, true, false, false, false, false); \
-                        } else if (swa_kernel_arm == SwaKernelArm::kRank3) {        \
-                            SWA_LAUNCH_BDKV_REG_RANK_TP(32, false, true, false, false, false); \
-                        } else if (swa_kernel_arm == SwaKernelArm::kRank4) {        \
-                            SWA_LAUNCH_BDKV_REG_RANK_TP(32, false, false, true, false, false); \
-                        } else if (swa_kernel_arm == SwaKernelArm::kRank5) {        \
-                            SWA_LAUNCH_BDKV_REG_RANK_TP(32, false, false, false, true, false); \
-                        } else if (swa_kernel_arm == SwaKernelArm::kRank6) {        \
-                            SWA_LAUNCH_BDKV_REG_RANK_TP(32, false, false, false, false, true); \
-                        } else { SWA_LAUNCH_BDKV_REG(32); }                         \
-                    } else { SWA_LAUNCH_BDKV_REG(32); }                             \
-                    break;                                                          \
-                default:                                                              \
-                    if ((bdkv_tp == 4 || bdkv_tp == 8) &&                             \
-                        (int64_t)batch_size * seq_len * heads * head_dim <= 0x7fffffffLL) { \
-                        SWA_LAUNCH_BDKV_REG_INDEX32();                               \
-                    } else { SWA_LAUNCH_BDKV_REG(64); }                               \
-                    break;                                                            \
+                case 16:  SWA_LAUNCH_BDKV_REG(16); break;                            \
+                case 32:  SWA_LAUNCH_BDKV_REG(32); break;                            \
+                default:  SWA_LAUNCH_BDKV_REG(64); break;                            \
             }                                                                        \
         } else                                                                       \
         backward_dkv_kernel_mma<scalar_t>                                            \
@@ -2942,45 +2872,12 @@ std::vector<at::Tensor> swa_backward_typed(
             grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(), \
             k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),        \
             L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),               \
-            gk_dst, gv_dst, \
-            batch_size, heads, seq_len, head_dim, head_stride, row_stride,                                    \
+            gk_dst, gv_dst,                                                          \
+            batch_size, heads, seq_len, head_dim, head_stride, row_stride,           \
             num_registers, window_size, spatial_dims_ptr, num_spatial_dims,          \
             mma_tiles_per_row, mma_tiles_total);                                     \
     }                                                                                \
-    if (num_registers > 0) {                                                         \
-        if constexpr ((PL) == 4 && (GRP) == 16 && (std::is_same<scalar_t, c10::Half>::value || std::is_same<scalar_t, c10::BFloat16>::value)) { \
-        backward_dkv_registers_kernel_grouped<scalar_t, PL, GRP, false, true>      \
-            <<<batch_size * heads * num_registers * dkv_reg_splits,               \
-               SWA_DKV_REG_THREADS>>>(           \
-            grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(), \
-            k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),        \
-            L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),               \
-            register_grad_k.data_ptr<acc_ptr_t>(), register_grad_v.data_ptr<acc_ptr_t>(), \
-            batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, dkv_reg_splits, register_grad_seq_len); \
-        } else { \
-        backward_dkv_registers_kernel_grouped<scalar_t, PL, GRP>                     \
-            <<<batch_size * heads * num_registers * dkv_reg_splits,               \
-               SWA_DKV_REG_THREADS>>>(           \
-            grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(), \
-            k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),        \
-            L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),               \
-            register_grad_k.data_ptr<acc_ptr_t>(), register_grad_v.data_ptr<acc_ptr_t>(), \
-            batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, dkv_reg_splits, register_grad_seq_len); \
-        } \
-        const int64_t _rthreads = reg_base * reg_splits * (GRP);                     \
-        const dim3 _rblocks(static_cast<unsigned>((_rthreads + 255) / 256), 1, 1);   \
-        backward_dq_registers_split_kernel<scalar_t, PL, GRP><<<_rblocks, dq_threads>>>( \
-            grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(), \
-            k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),        \
-            L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),               \
-            partial_dq.data_ptr<acc_ptr_t>(),                                        \
-            batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, reg_splits);        \
-        const dim3 _mblocks(static_cast<unsigned>(reg_base), 1, 1);                  \
-        const dim3 _mthreads(static_cast<unsigned>(head_dim), 1, 1);                 \
-        merge_register_dq_kernel<scalar_t><<<_mblocks, _mthreads>>>(                 \
-            partial_dq.data_ptr<acc_ptr_t>(), grad_q_reshaped.data_ptr<scalar_t>(),  \
-            batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, reg_splits);        \
-    }
+    SWA_LAUNCH_REGISTER_GRADS(PL, GRP)
 
 #define LAUNCH_BACKWARD_GROUPED(PL, GRP)                                                      \
     backward_dq_kernel_grouped<scalar_t, PL, GRP><<<dq_g_blocks, dq_threads>>>(               \
@@ -2988,53 +2885,18 @@ std::vector<at::Tensor> swa_backward_typed(
         k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),                \
         L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),                         \
         grad_q_reshaped.data_ptr<scalar_t>(),                                            \
-        batch_size, heads, seq_len, head_dim, head_stride, row_stride,                                            \
+        batch_size, heads, seq_len, head_dim, head_stride, row_stride,                   \
         num_registers, window_size, spatial_dims_ptr, num_spatial_dims);                 \
     if (num_seq_keys > 0) {                                                              \
-        backward_dkv_kernel_grouped<scalar_t, PL, GRP><<<dkv_g_blocks, dq_threads>>>(         \
-            grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(),  \
-            k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),            \
-            L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),                     \
-            gk_dst, gv_dst,  \
-            batch_size, heads, seq_len, head_dim, head_stride, row_stride,                                        \
-            num_registers, window_size, spatial_dims_ptr, num_spatial_dims);             \
-    }                                                                                    \
-    if (num_registers > 0) {                                                             \
-        if constexpr ((PL) == 4 && (GRP) == 16 && (std::is_same<scalar_t, c10::Half>::value || std::is_same<scalar_t, c10::BFloat16>::value)) { \
-        backward_dkv_registers_kernel_grouped<scalar_t, PL, GRP, false, true>                \
-            <<<batch_size * heads * num_registers * dkv_reg_splits,               \
-               SWA_DKV_REG_THREADS>>>(               \
-            grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(),  \
-            k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),            \
-            L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),                     \
-            register_grad_k.data_ptr<acc_ptr_t>(), register_grad_v.data_ptr<acc_ptr_t>(), \
-            batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, dkv_reg_splits, register_grad_seq_len); \
-        } else { \
-        backward_dkv_registers_kernel_grouped<scalar_t, PL, GRP>                              \
-            <<<batch_size * heads * num_registers * dkv_reg_splits,               \
-               SWA_DKV_REG_THREADS>>>(               \
-            grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(),  \
-            k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),            \
-            L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),                     \
-            register_grad_k.data_ptr<acc_ptr_t>(), register_grad_v.data_ptr<acc_ptr_t>(), \
-            batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, dkv_reg_splits, register_grad_seq_len); \
-        } \
-        /* Register-query dQ: split over key chunks, then summed. The grouped   */ \
-        /* dq kernel above returns immediately for these queries.               */ \
-        const int64_t _rthreads = reg_base * reg_splits * (GRP);                         \
-        const dim3 _rblocks(static_cast<unsigned>((_rthreads + 255) / 256), 1, 1);       \
-        backward_dq_registers_split_kernel<scalar_t, PL, GRP><<<_rblocks, dq_threads>>>( \
+        backward_dkv_kernel_grouped<scalar_t, PL, GRP><<<dkv_g_blocks, dq_threads>>>(    \
             grad_output_reshaped.data_ptr<scalar_t>(), q_reshaped.data_ptr<scalar_t>(),  \
             k_reshaped.data_ptr<scalar_t>(), v_reshaped.data_ptr<scalar_t>(),            \
             L_reshaped.data_ptr<acc_ptr_t>(), D.data_ptr<acc_ptr_t>(),                   \
-            partial_dq.data_ptr<acc_ptr_t>(),                                            \
-            batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, reg_splits);            \
-        const dim3 _mblocks(static_cast<unsigned>(reg_base), 1, 1);                      \
-        const dim3 _mthreads(static_cast<unsigned>(head_dim), 1, 1);                     \
-        merge_register_dq_kernel<scalar_t><<<_mblocks, _mthreads>>>(                     \
-            partial_dq.data_ptr<acc_ptr_t>(), grad_q_reshaped.data_ptr<scalar_t>(),      \
-            batch_size, heads, seq_len, head_dim, head_stride, row_stride, num_registers, reg_splits);            \
-    }
+            gk_dst, gv_dst,                                                              \
+            batch_size, heads, seq_len, head_dim, head_stride, row_stride,               \
+            num_registers, window_size, spatial_dims_ptr, num_spatial_dims);             \
+    }                                                                                    \
+    SWA_LAUNCH_REGISTER_GRADS(PL, GRP)
 
     ([&] {
         using acc_ptr_t = typename swa_acc<scalar_t>::type;
@@ -3047,22 +2909,56 @@ std::vector<at::Tensor> swa_backward_typed(
         const swa_grad_dst<scalar_t> gv_dst{
             narrow_grads ? nullptr : grad_v_reshaped.data_ptr<acc_ptr_t>(),
             narrow_grads ? grad_v_reshaped.data_ptr<scalar_t>() : nullptr};
-        // Workspace for the register-query dQ split. ZEROED, not empty: a
-        // degenerate register query (l_sum == 0) returns before writing its
-        // slice, and the merge sums every slice unconditionally.
+        constexpr bool kFuseDtype = std::is_same<scalar_t, c10::Half>::value ||
+                                    std::is_same<scalar_t, c10::BFloat16>::value;
+        // Fused register-query dQ: the register dKV kernel (ranks 1-4) also runs
+        // phase 1 (the register queries) for every spatial key tile; one register
+        // chunk. bf16 only: register queries attend all N keys, so dS ~ 1/N, which
+        // is fp16-subnormal at long sequences once cast for the MMA; the unfused
+        // split kernel keeps fp32 for fp16.
+        const bool fuse_reg_dq = std::is_same<scalar_t, c10::BFloat16>::value
+            && use_mma && use_bdkv_reg
+            && use_grouped && num_seq_keys > 0
+            && num_registers > 0 && num_registers <= SWA_MMA_TILE
+            // Not at ranks 5+: there the extra phase-1 work in dKV cost more than the
+            // split kernel it replaces (6D: dKV 8.6 -> 10.3 ms).
+            && swa_kernel_arm != SwaKernelArm::kRank5 && swa_kernel_arm != SwaKernelArm::kRank6
+            && swa_kernel_arm != SwaKernelArm::kGeneric;
+        at::Tensor reg_dq_slots;
+        if (fuse_reg_dq)
+            reg_dq_slots = at::zeros({(int64_t)batch_size * heads * SWA_REG_DKV_SLOTS
+                                      * num_registers * head_dim}, opts.dtype(at::kFloat));
         const int64_t reg_base = static_cast<int64_t>(batch_size) * heads * num_registers;
-        const int reg_splits = (num_registers > 0) ? swa_register_splits(reg_base, seq_len) : 1;
+        const int reg_splits = (num_registers > 0 && !fuse_reg_dq)
+            ? swa_register_splits_target(static_cast<int64_t>(batch_size) * heads
+                                  * ((num_registers + SWA_REG_DQ_RT - 1) / SWA_REG_DQ_RT), seq_len)
+            : 1;
+        // Fused register dK/dV: exactly the conditions under which
+        // SWA_LAUNCH_BDQ_REG launches backward_dq_kernel_mma_reg_tp (register dQ,
+        // which implies head_dim 16/32/64/128, at ranks 2-6), one register chunk,
+        // compact fp32 register grads (the merge sums the slots).
+        const bool fuse_reg_dkv = kFuseDtype && use_mma && use_bdq_reg && bdq_tp_tile
+            && compact_register_grads
+            && num_registers > 0 && num_registers <= SWA_MMA_TILE;
+        at::Tensor reg_dk_slots, reg_dv_slots;
+        if (fuse_reg_dkv) {
+            const int64_t n = (int64_t)batch_size * heads * SWA_REG_DKV_SLOTS * num_registers * head_dim;
+            reg_dk_slots = at::zeros({n}, opts.dtype(at::kFloat));
+            reg_dv_slots = at::zeros({n}, opts.dtype(at::kFloat));
+        }
+        // Fused: the grouped kernel only covers the register queries [0, R).
+        const int dkv_reg_qlimit = fuse_reg_dkv ? num_registers : seq_len;
         // Splits for the register dK/dV kernel, whose grid would otherwise be only
-        // batch*heads*num_registers blocks. It accumulates with ATOMIC_ADD_ACC, so
-        // splitting the query range needs no merge pass.
-        const int64_t dkv_reg_base = (int64_t)batch_size * heads * num_registers;
-        // SWA_DKV_REG_SPLITS=1 forces a single split.
-        const int dkv_target = swa_env_int("SWA_DKV_REG_TARGET",
-                                           SWA_REGISTER_SPLIT_TARGET_GROUPS,
-                                           256, 65536);
-        const int dkv_reg_splits =
-            (num_registers > 0 && swa_env_int("SWA_DKV_REG_SPLITS", 0, 0, 1) == 0)
-                ? swa_register_splits_target(dkv_reg_base, seq_len, dkv_target) : 1;
+        // batch*heads*ceil(R/RT) blocks. It accumulates with ATOMIC_ADD_ACC, so
+        // splitting the query range needs no merge pass. Fused, it only scans the R
+        // register queries: one split.
+        const int dkv_reg_splits = (num_registers > 0 && !fuse_reg_dkv)
+            ? swa_register_splits_target((int64_t)batch_size * heads * num_registers, seq_len,
+                                         SWA_DKV_REG_SPLIT_TARGET, SWA_DKV_REG_SPLIT_MAX)
+            : 1;
+        // Workspace for the register-query dQ split: one row per (register query,
+        // split). The split kernel writes every row (zeros for a query that attended
+        // nothing), and the merge sums them.
         at::Tensor partial_dq;
         if (num_registers > 0 && use_grouped) {
             partial_dq = at::zeros({reg_base * reg_splits, head_dim}, gopts);
@@ -3115,7 +3011,10 @@ std::vector<at::Tensor> swa_backward_typed(
                     register_grad_v.data_ptr<acc_ptr_t>(),
                     grad_k_reshaped.data_ptr<scalar_t>(),
                     grad_v_reshaped.data_ptr<scalar_t>(),
-                    heads, seq_len, head_dim, num_registers, head_stride, row_stride);
+                    heads, seq_len, head_dim, num_registers, head_stride, row_stride,
+                    fuse_reg_dkv ? reg_dk_slots.data_ptr<float>() : nullptr,
+                    fuse_reg_dkv ? reg_dv_slots.data_ptr<float>() : nullptr,
+                    fuse_reg_dkv ? SWA_REG_DKV_SLOTS : 0);
         }
     })();
 #undef LAUNCH_BACKWARD

@@ -3,12 +3,13 @@
 Both dispatchers branch on head_dim to pick a compile-time instantiation, and the
 forward chooses between two kernels:
 
-  * `forward_kernel_grouped<scalar_t, PER_LANE>` when head_dim is
-    SWA_FWD_GROUP (8) times a power of two, i.e. {8, 16, 32, 64, 128, 256}. A group
-    of 8 lanes cooperates on one query and the score is combined by warp shuffle.
+  * `forward_kernel_grouped<scalar_t, PER_LANE, GROUP>` when head_dim is in
+    {8, 16, 32, 64, 128, 256} (swa_use_grouped). A group of SWA_GROUP_FOR(head_dim)
+    lanes (head_dim / SWA_LANE_SLICE, clamped to [1, 32]) cooperates on one query
+    and the score is combined by warp shuffle.
   * `forward_kernel_fused<scalar_t, MAX_HEAD_DIM>` (one thread per query) for
-    everything else: head_dim < 8, odd sizes, and multiples of 8 whose per-lane
-    slice is not a power of two (24, 40, ...).
+    everything else: head_dim < 8, odd sizes, and the other multiples of 8
+    (24, 40, ...).
 
 Tensors are tiny (a 4x4 grid, batch 2); the point is branch coverage, not scale.
 Everything runs in float64 against the shared dense reference.
@@ -33,8 +34,8 @@ BATCH = 2
 # head_dim -> which forward kernel the dispatcher should select. The comment is
 # the branch being covered; the value is not asserted (the kernels must agree),
 # it documents intent so a dispatch change shows up as a diff here.
-GROUPED_HEAD_DIMS = [8, 16, 32, 64, 128, 256]   # PER_LANE = 1, 2, 4, 8, 16, 32
-FALLBACK_HEAD_DIMS = [1, 2, 5, 24, 40, 33]      # not 8 * power-of-two
+GROUPED_HEAD_DIMS = [8, 16, 32, 64, 128, 256]   # (PER_LANE, GROUP) = (4,2) .. (4,32), (8,32)
+FALLBACK_HEAD_DIMS = [1, 2, 5, 24, 40, 33]      # not in swa_use_grouped's set
 
 
 def _dense_reference(q, k, v, heads, head_dim, mask, grad_out):

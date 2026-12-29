@@ -122,7 +122,12 @@ def _make_flex(shape, radius, t):
             qg, kg = qg // n, kg // n
         return (qi < REGISTERS) | (ki < REGISTERS) | near
 
-    block_mask = create_block_mask(mask_mod, None, None, t, t, device="cuda")
+    # _compile=True builds the block mask block by block; without it torch materialises
+    # the dense t x t mask, which runs out of memory from ~65k tokens on a 48 GB GPU.
+    # A fresh compile per shape: past torch.compile's recompile limit flex_attention silently
+    # falls back to eager, which materialises the dense score matrix.
+    torch._dynamo.reset()
+    block_mask = create_block_mask(mask_mod, None, None, t, t, device="cuda", _compile=True)
     compiled = torch.compile(flex_attention)
 
     def fn(q, k, v):

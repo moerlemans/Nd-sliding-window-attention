@@ -5,7 +5,7 @@ Register queries attend every key. That scan is split over `num_splits` key chun
 recombined: by a log-sum-exp merge in the forward, and a plain sum in the backward
 (enough there because L is already known).
 
-`swa_register_splits()` caps the split count at `seq_len / SWA_REGISTER_SPLIT_MIN_CHUNK`
+`swa_register_splits_target()` caps the split count at `seq_len / SWA_REGISTER_SPLIT_MIN_CHUNK`
 (256), so num_splits is 1 for any sequence shorter than 512 and the small tests elsewhere
 never exercise the merge. These tests are deliberately large: a 64x64 grid is 4104
 tokens, num_splits = 16. Do not shrink them.
@@ -114,3 +114,26 @@ def test_registers_zero_still_works():
     out = sliding_window_attention_flat(q, k, v, HEADS, WINDOW, 0, list(GRID))
     ref = _dense_reference(q, k, v, HEADS, HEAD_DIM, GRID, 0, WINDOW)
     assert (out - ref).abs().max().item() < 1e-12
+
+
+@pytest.mark.parametrize("num_registers", [5, 9])
+def test_register_tiles_partial_last_tile(num_registers):
+    """The register kernels handle register tokens in tiles of 4 (SWA_*_RT): a
+    count that is not a multiple of 4 leaves a partial last tile. Output and ALL
+    gradients (register rows go through the fwd/dQ splits and the register dK/dV
+    kernel) against the dense float64 reference."""
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    grid = (32, 48)
+    n = grid[0] * grid[1] + num_registers
+    q, k, v = (torch.randn((1, n, 2 * 32), device="cuda", dtype=torch.float64,
+                           generator=gen).requires_grad_(True) for _ in range(3))
+    out = sliding_window_attention_flat(q, k, v, 2, WINDOW, num_registers, list(grid))
+    g = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (q, k, v), g)
+    qr, kr, vr = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+    ref = _dense_reference(qr, kr, vr, 2, 32, grid, num_registers, WINDOW)
+    grads_ref = torch.autograd.grad(ref, (qr, kr, vr), g)
+    assert (out - ref).abs().max().item() < 1e-11
+    for name, a, b in zip("qkv", grads, grads_ref):
+        err = (a - b).abs().max().item()
+        assert err < 1e-10, f"d{name} off by {err:.3e}"

@@ -39,7 +39,8 @@ def test_opcheck_backward():
 
 
 def test_fake_shapes_match_kernel():
-    for dtype in (torch.float32, torch.float64):
+    # fp16/bf16: the tensor-core path on sm_80+, what training under autocast uses
+    for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         q, k, v = (t.to(dtype) for t in _flat())
         out, L = ops.forward(q, k, v, HEADS, RADIUS, REGS, list(GRID))
         with torch._subclasses.fake_tensor.FakeTensorMode() as mode:
@@ -49,13 +50,14 @@ def test_fake_shapes_match_kernel():
         assert (f_L.shape, f_L.dtype) == (L.shape, L.dtype)
 
 
-def test_compile_fullgraph_matches_eager():
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_compile_fullgraph_matches_eager(dtype):
     def f(q, k, v):
         return sliding_window_attention(q, k, v, radius=RADIUS, num_registers=REGS,
                                         spatial_dims=GRID)
 
     def run(fn):
-        q, k, v = (t.view(2, TOKENS, HEADS, HEAD_DIM).detach().requires_grad_()
+        q, k, v = (t.view(2, TOKENS, HEADS, HEAD_DIM).to(dtype).detach().requires_grad_()
                    for t in _flat(seed=1))
         out = fn(q, k, v)
         out.square().sum().backward()

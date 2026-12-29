@@ -1,6 +1,6 @@
 """Correctness of the tensor-core (MMA) path: the same checks as the scalar kernel.
 
-The MMA path only dispatches for fp16/bf16 with head_dim a multiple of 16, which the
+The MMA path only dispatches for fp16/bf16 with head_dim in {16, 32, 64, 128}, which the
 float64/float32 tests never reach. Every test here sets SWA_FORCE_MMA=1, which makes
 the dispatcher RAISE rather than fall back to the scalar kernel, so a test cannot pass
 on the wrong path.
@@ -385,3 +385,71 @@ def test_mma_and_scalar_are_actually_different_kernels(dtype):
     )
     # ...but they must still agree numerically.
     assert (mma.double() - ref.double()).abs().max().item() < TOL[dtype]
+
+
+# Register-token counts and layouts that the register fusions (fuse_reg_dkv,
+# fuse_reg_dq in kernel_impl.cuh) and the register-query tiles (RT=4) treat
+# specially: one full 8-wide n-tile (R=8 elsewhere), a partly filled second n-tile
+# (9, 13), both full (16), the fusion-off boundary (17), R=1, batch*heads > 1
+# (slot/merge offsets), rank 1, and head_dim 128. All gradients against float64,
+# under SWA_FORCE_MMA.
+REGISTER_COUNT_CASES = [
+    # (spatial, num_registers, window, head_dim, batch, heads)
+    ((16, 24), 1, 2, 64, 2, 2),
+    ((16, 24), 9, 2, 64, 2, 2),
+    ((16, 24), 13, 2, 32, 1, 3),
+    ((16, 24), 16, 2, 64, 2, 2),
+    ((16, 24), 17, 2, 32, 1, 2),
+    ((6, 8, 16), 13, 1, 64, 2, 2),
+    ((512,), 5, 8, 32, 2, 2),
+    ((16, 16), 9, 2, 128, 1, 2),
+]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("spatial,num_registers,window,head_dim,batch,heads",
+                         REGISTER_COUNT_CASES)
+def test_mma_register_counts_gradients(dtype, spatial, num_registers, window,
+                                       head_dim, batch, heads):
+    total = num_registers + math.prod(spatial)
+    g = torch.Generator(device="cuda").manual_seed(3)
+    q, k, v = (torch.randn(batch, total, heads * head_dim, device="cuda", dtype=dtype,
+                           generator=g, requires_grad=True) for _ in range(3))
+    with _env(SWA_FORCE_MMA="1"):
+        out = sliding_window_attention_flat(
+            q, k, v, heads, window, num_registers, list(spatial))
+        go = torch.randn(out.shape, device="cuda", dtype=dtype, generator=g)
+        got = torch.autograd.grad(out, (q, k, v), go)
+    ref = _dense_reference_grads(q, k, v, go, heads, head_dim, window,
+                                 num_registers, spatial)
+    for name, a, b in zip(("dq", "dk", "dv"), got, ref):
+        assert torch.isfinite(a).all(), f"{name} has non-finite values"
+        err = (a.double() - b).abs().max().item()
+        reg_err = (a[:, :num_registers].double() - b[:, :num_registers]).abs().max().item()
+        assert err < TOL[dtype] * 4, f"{name} max abs err {err:.3e} (register rows {reg_err:.3e})"
+
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("head_dim", [48, 96])
+def test_non_instantiated_head_dim_falls_back(dtype, head_dim, monkeypatch):
+    """head_dim 48/80/96/112 are multiples of 16 but have no MMA instantiation: the
+    default dispatch (no SWA_FORCE_MMA / SWA_DISABLE_MMA) must route them to the
+    scalar path - forward AND backward with registers, where the HD=128 MMA kernel and
+    the register split workspaces would otherwise be used. MMA-eligible grid otherwise."""
+    spatial, window, nreg, heads = (16, 16), 2, 4, 2
+    total = nreg + math.prod(spatial)
+    g = torch.Generator(device="cuda").manual_seed(5)
+    q, k, v = (torch.randn(2, total, heads * head_dim, device="cuda", dtype=dtype,
+                           generator=g, requires_grad=True) for _ in range(3))
+    monkeypatch.delenv("SWA_FORCE_MMA", raising=False)
+    monkeypatch.delenv("SWA_DISABLE_MMA", raising=False)
+    out = sliding_window_attention_flat(q, k, v, heads, window, nreg, list(spatial))
+    go = torch.randn(out.shape, device="cuda", dtype=dtype, generator=g)
+    got = torch.autograd.grad(out, (q, k, v), go)
+    ref_out = _dense_reference(q, k, v, heads, head_dim, window, nreg, spatial)
+    assert (out.double() - ref_out).abs().max().item() < TOL[dtype]
+    ref = _dense_reference_grads(q, k, v, go, heads, head_dim, window, nreg, spatial)
+    for name, a, b in zip(("dq", "dk", "dv"), got, ref):
+        err = (a.double() - b).abs().max().item()
+        assert err < TOL[dtype] * 4, f"head_dim {head_dim} {name}: max abs err {err:.3e}"

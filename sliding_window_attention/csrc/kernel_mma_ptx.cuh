@@ -76,6 +76,16 @@ __device__ __forceinline__ void swa_ldmatrix_x2(uint32_t (&r)[2], const void* p)
 #endif
 }
 
+__device__ __forceinline__ void swa_ldmatrix_x4_trans(uint32_t (&r)[4], const void* p) {
+#if SWA_PTX_LDMATRIX_OK
+    const uint32_t a = swa_smem_addr(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+    r[0] = r[1] = r[2] = r[3] = 0u; (void)p;
+#endif
+}
+
 __device__ __forceinline__ void swa_ldmatrix_x2_trans(uint32_t (&r)[2], const void* p) {
 #if SWA_PTX_LDMATRIX_OK
     const uint32_t a = swa_smem_addr(p);

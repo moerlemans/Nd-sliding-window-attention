@@ -1,19 +1,39 @@
 // ============================================================================
-// Tensor-core windowed attention, N-dimensional.
+// Tensor-core windowed attention, N-dimensional (fp16/bf16 only). Spatial
+// (grid) tokens only: register tokens are handled by the scalar split kernels in
+// kernel_impl.cuh, except for the two fusions noted below.
 //
-// A query tile is 16 CONSECUTIVE queries along the LAST spatial axis. They share
-// their coordinates (and hence window intervals) on every other axis, so:
-//   * the union of their key sets is the shared box dilated by 2r on ONE axis,
-//     so the tile waste is (16 + 2r) / (2r + 1) at every rank;
-//   * the per-(query,key) mask collapses to |q_last - k_last| <= r, a single
-//     1-D comparison, so no rank-dependent code appears in the inner loop.
+// KERNELS IN THIS FILE (host selection: swa_forward_typed / swa_backward_typed
+// in kernel_impl.cuh):
+//   Register-resident, raw mma.m16n8k16, sm_80+, head_dim 16/32/64/128:
+//     forward_kernel_mma_reg              forward; BW warps share one staged key box
+//     backward_dq_kernel_mma_reg_tp       dQ, ranks 2-6, 4x4 query tile; optionally
+//                                         also the register KEYS' dK/dV
+//     backward_dq_kernel_mma_reg_perwarp  dQ, rank 1 and ranks 7/8, 1x16 strip
+//     backward_dkv_kernel_mma_reg         dK/dV (head_dim <= 64), key-parallel 4x4
+//                                         key tile (1x16 at rank 1); optionally
+//                                         also the register QUERIES' dQ (bf16)
+//   WMMA (scores round-tripped through shared memory), the fallback when the
+//   register kernels cannot run (fp16 below sm_80, dK/dV at head_dim 128,
+//   SWA_DISABLE_MMA_REG=1):
+//     forward_kernel_mma, backward_dq_kernel_mma, backward_dkv_kernel_mma
 //
-// Key enumeration reuses compute_neighbor_ranges / walk_begin / SWA_WALK_NEXT
-// with only the last axis's range widened: forward and backward must enumerate
-// the same neighbour set, so there is no second implementation of it.
+// TILES. A WMMA tile is 16 CONSECUTIVE queries along the LAST spatial axis. They
+// share their coordinates (hence window intervals) on every other axis, so the
+// union of their key sets is the shared box dilated by 2r on ONE axis (tile
+// waste (16 + 2r) / (2r + 1) at every rank) and the per-(query,key) mask is the
+// single comparison |q_last - k_last| <= r. The register kernels use a TP x TL
+// tile on the last two axes instead (see MULTI-AXIS QUERY TILES): less waste,
+// one more comparison, still no rank-dependent code in the inner loop.
 //
-// Two families: WMMA kernels (scores round-tripped through shared memory), and
-// register-resident kernels on raw mma.m16n8k16 (kernel_mma_ptx.cuh).
+// Key enumeration reuses compute_neighbor_ranges (kernel_impl.cuh) with only the
+// tiled axes' ranges widened; forward and backward must enumerate the same
+// neighbour set, so there is no second implementation of it. The register
+// kernels list a chunk's keys in parallel (one decode per thread or lane), in the
+// same order as the serial walk_begin / SWA_WALK_NEXT walk the WMMA kernels use.
+//
+// RANK1..RANK6 template flags make the walk's axis count a compile-time constant
+// (ranks 7/8 use the runtime-rank walk, whose small arrays live in local memory).
 //
 // Staging (global -> shared): no runtime division by head_dim per element (use
 // swa_mma_tile_iter), warp-uniform key indices in shared memory rather than a
@@ -77,10 +97,12 @@ template <> struct swa_mma_type<c10::BFloat16> { using type = __nv_bfloat16; };
 __device__ inline __half     swa_mma_cvt(float x, __half*)     { return __float2half(x); }
 __device__ inline __nv_bfloat16 swa_mma_cvt(float x, __nv_bfloat16*) { return __float2bfloat16(x); }
 
-// Host-side twin of the dispatch condition. head_dim must be a multiple of the
-// WMMA k-dimension, and the dtype must have a tensor-core path at all.
+// Host-side head_dim condition of the tensor-core path (see swa_use_mma).
 static inline bool swa_mma_head_dim_ok(int head_dim) {
-    return head_dim > 0 && head_dim % SWA_MMA_TILE == 0 && head_dim <= 128;
+    // Exactly the head_dims the MMA launches instantiate. 48/80/96/112 are multiples of
+    // 16 too, but the dispatch switches would send them to the HD=128 instantiation
+    // (and, with registers, to unallocated split workspaces); they take the scalar path.
+    return head_dim == 16 || head_dim == 32 || head_dim == 64 || head_dim == 128;
 }
 
 // ---------------------------------------------------------------------------
@@ -215,11 +237,12 @@ __device__ __forceinline__ void swa_mma_stage_async(
     const scalar_t* __restrict__ a_src, mma_t* __restrict__ a_dst,
     const scalar_t* __restrict__ b_src, mma_t* __restrict__ b_dst,
     const int* __restrict__ rows, size_t row_base, int row_stride,
-    int head_dim, int smem_ld, int lane, int nthreads = 32) {
+    int head_dim, int smem_ld, int lane, int nthreads = 32,
+    int nrows = SWA_MMA_TILE) {
 
     static_assert(SWA_MMA_VEC * sizeof(scalar_t) == sizeof(uint4),
                   "cp.async path moves exactly 16 bytes per instruction");
-    swa_mma_tile_iter it(lane, head_dim, nthreads);
+    swa_mma_tile_iter it(lane, head_dim, nthreads, nrows);
     const int total = it.total();
     for (int t = lane; t < total; t += nthreads) {
         const int seq = rows[it.row];
@@ -230,6 +253,46 @@ __device__ __forceinline__ void swa_mma_stage_async(
                        + it.col * SWA_MMA_VEC;
         swa_cp_async_16(a_dst + off, a_src + g, seq >= 0);
         if (b_src) swa_cp_async_16(b_dst + off, b_src + g, seq >= 0);
+        it.next();
+    }
+}
+
+// dQ_tp REGISTER PREFETCH (HD <= 64 only: at HD 128 it would need 255 registers
+// and spill, so HD 128 keeps synchronous staging). One warp's [16 x HD] K and V
+// tiles held in REGISTERS (NB = HD/16 bundles per lane and tensor), so chunk c+1
+// can be loaded from global while chunk c is computed, with no extra shared
+// memory. `kr` is THIS lane's key row (lanes 0..15, one key each; -1 = pad); the
+// row of each bundle is fetched from its owner lane by shuffle, so all 32 lanes
+// must call these together.
+template <typename scalar_t, int HD>
+__device__ __forceinline__ void swa_mma_kv_load_regs(
+    const scalar_t* __restrict__ k_src, const scalar_t* __restrict__ v_src,
+    uint4 (&kreg)[HD / 16], uint4 (&vreg)[HD / 16], int kr,
+    size_t row_base, int row_stride, int lane) {
+    swa_mma_tile_iter it(lane, HD, 32, SWA_MMA_TILE);
+    #pragma unroll
+    for (int i = 0; i < HD / 16; ++i) {
+        const int seq = __shfl_sync(0xffffffffu, kr, it.row);
+        uint4 a = make_uint4(0u, 0u, 0u, 0u), b = a;
+        if (seq >= 0) {
+            const size_t g = SWA_ROW(row_base, row_stride, seq) + it.col * SWA_MMA_VEC;
+            a = *reinterpret_cast<const uint4*>(k_src + g);
+            b = *reinterpret_cast<const uint4*>(v_src + g);
+        }
+        kreg[i] = a; vreg[i] = b;
+        it.next();
+    }
+}
+template <typename mma_t, int HD>
+__device__ __forceinline__ void swa_mma_kv_store_regs(
+    mma_t* __restrict__ Ks, mma_t* __restrict__ Vs,
+    const uint4 (&kreg)[HD / 16], const uint4 (&vreg)[HD / 16], int lane) {
+    swa_mma_tile_iter it(lane, HD, 32, SWA_MMA_TILE);
+    #pragma unroll
+    for (int i = 0; i < HD / 16; ++i) {
+        const int off = it.row * (HD + SWA_MMA_VEC) + it.col * SWA_MMA_VEC;
+        *reinterpret_cast<uint4*>(Ks + off) = kreg[i];
+        *reinterpret_cast<uint4*>(Vs + off) = vreg[i];
         it.next();
     }
 }
@@ -359,19 +422,6 @@ __global__ void swa_mma_probe_matmul_kernel(
   }
 }
 
-// STAGES 1 = synchronous staging. STAGES 2 = cp.async double buffering, so
-// chunk i+1's copy overlaps chunk i's mma work. Set to 1: shared memory here is
-// per warp, so a second buffer costs too much occupancy and measured slower. The
-// pipeline is kept, toggled by this constant.
-#define SWA_MMA_STAGES 1
-
-__host__ __device__ static inline size_t swa_mma_fwd_reg_smem(int head_dim) {
-    // Qs + STAGES x (Ks, Vs). No Ss, no Os, no ms/ls/as - that is the point.
-    return (size_t)(SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2
-         + (size_t)(SWA_MMA_STAGES * 2 * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2
-         + (size_t)SWA_MMA_STAGES * SWA_MMA_ROWIDX_BYTES;
-}
-
 static inline bool swa_mma_reg_head_dim_ok(int head_dim) {
     return head_dim == 16 || head_dim == 32 || head_dim == 64 || head_dim == 128;
 }
@@ -383,21 +433,13 @@ static inline bool swa_mma_reg_head_dim_ok(int head_dim) {
 //     waste = (BW + 2r)(16 + 2r) / (2r + 1)^2      <- still no rank in it
 //
 // Larger BW stages fewer keys per warp but dilates the box, so BW depends on the
-// radius and the query tile shape `tp` (see MULTI-AXIS QUERY TILES):
-//   TP=4:  BW = 2 for r >= 4, else 1.
-//   TP=1:  the largest BW in {1,2,4} with (BW + 2r) / (1 + 2r) <= 1.25.
-// Rank 1 always uses BW=1. SWA_MMA_TP and SWA_MMA_BW override at runtime.
-static inline int swa_mma_block_warps(int window_size, int num_spatial_dims,
-                                      int tp) {
+// radius (ranks >= 2 use the TP=4 query tile, see MULTI-AXIS QUERY TILES):
+// BW = 2 for r >= 2 (forward -3% on a 48^3 r2 grid, -14% on 32^3 r2 hd64), else 1 (at r=1
+// the extra dilation (2+2r)/(1+2r) is 33%: 4D/6D fwd +8/+15% at BW=2).
+// Rank 1 always uses BW=1. SWA_MMA_BW overrides at runtime (ranks >= 2).
+static inline int swa_mma_block_warps(int window_size, int num_spatial_dims) {
     if (num_spatial_dims < 2) return 1;   // no second-to-last axis to tile
-    if (tp >= 4) return (window_size >= 4) ? 2 : 1;
-    // TP=1 rule: largest BW in {1,2,4} whose extra dilation of the
-    // second-to-last axis costs at most 25%.
-    const int denom = 1 + 2 * window_size;
-    int best = 1;
-    for (int bw = 2; bw <= 4; bw <<= 1)
-        if (4 * (bw + 2 * window_size) <= 5 * denom) best = bw;
-    return best;
+    return (window_size >= 2) ? 2 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -414,42 +456,22 @@ static inline int swa_mma_block_warps(int window_size, int num_spatial_dims,
 // ---------------------------------------------------------------------------
 #define SWA_MMA_KEYS(nkt) (8 * (nkt))
 
+// Q ALIAS: the per-warp Q tiles are read ONCE (into q_frag) before any key is
+// staged into the SECOND K/V buffer, so they can live in that buffer (Ks1|Vs1,
+// 2*KC rows) when BW*16 <= 2*KC - fewer smem bytes per block, more blocks per SM.
+// Device and host agree through swa_fwd_qalias().
+__host__ __device__ static inline bool swa_fwd_qalias(int block_warps, int kc) {
+    return block_warps * SWA_MMA_TILE <= 2 * kc;
+}
 // Per BLOCK, not per warp: Qs is per-warp (BW of them) but K/V are shared.
 __host__ __device__ static inline size_t swa_mma_fwd_coop_smem(
     int head_dim, int block_warps, int nkt) {
     const int kc = SWA_MMA_KEYS(nkt);
-    return (size_t)(block_warps * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2   // Qs per warp
-         + (size_t)(2 * kc * SWA_MMA_LDH(head_dim)) * 2                      // Ks, Vs shared
+    return (swa_fwd_qalias(block_warps, kc) ? (size_t)0
+            : (size_t)(block_warps * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2)   // Qs per warp
+         + (size_t)(2 * 2 * kc * SWA_MMA_LDH(head_dim)) * 2                  // Ks, Vs shared, x2 buffers
          + (size_t)(block_warps * SWA_MMA_TILE) * sizeof(int)                // qrows per warp
-         + (size_t)(3 * kc) * sizeof(int)                                    // krows, k_last, k_prev
-         + (size_t)2 * sizeof(int);                                          // chunk prev-coord range
-}
-
-// Volumetric variant: DL query slabs share ONE staged key box, so Qs and qrows
-// scale by DL but Ks/Vs do not. kcdepth holds each staged key's coordinate on
-// the extra dilated axis. See forward_kernel_mma_reg_dl.
-__host__ __device__ static inline size_t swa_mma_fwd_coop_smem_dl(
-    int head_dim, int block_warps, int nkt, int dl) {
-    const int kc = SWA_MMA_KEYS(nkt);
-    return (size_t)(block_warps * dl * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2  // Qs per (warp, d)
-         + (size_t)(2 * kc * SWA_MMA_LDH(head_dim)) * 2                          // Ks, Vs shared
-         + (size_t)(block_warps * dl * SWA_MMA_TILE) * sizeof(int)               // qrows per (warp, d)
-         + (size_t)(4 * kc) * sizeof(int)                                        // krows, k_last, k_prev, k_depth
-         + (size_t)2 * sizeof(int);                                              // chunk prev-coord range
-}
-
-// Cooperative-BW variant extended to a SECOND axis (rank 4 only): block_warps is
-// already BW_prev*BW0. Each warp still owns one query tile, so covering the second
-// axis costs shared memory and warps, not per-thread registers. kcaxis0 and an
-// axis-0 range pair are added. See forward_kernel_mma_reg_bw4.
-__host__ __device__ static inline size_t swa_mma_fwd_coop_smem_bw4(
-    int head_dim, int block_warps, int nkt) {
-    const int kc = SWA_MMA_KEYS(nkt);
-    return (size_t)(block_warps * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2   // Qs per warp
-         + (size_t)(2 * kc * SWA_MMA_LDH(head_dim)) * 2                      // Ks, Vs shared
-         + (size_t)(block_warps * SWA_MMA_TILE) * sizeof(int)                // qrows per warp
-         + (size_t)(4 * kc) * sizeof(int)                                    // krows, k_last, k_prev, k_axis0
-         + (size_t)4 * sizeof(int);                                          // prev-range + axis0-range pairs
+         + (size_t)2 * (3 * kc + 2) * sizeof(int);                           // krows, k_last, k_prev, range; x2
 }
 
 // ---------------------------------------------------------------------------
@@ -474,8 +496,7 @@ __global__ void forward_kernel_mma_reg(
     int head_stride, int row_stride,
     int num_registers, int window_size,
     const int* __restrict__ spatial_dims, int num_spatial_dims,
-    int tiles_last, int prev_blocks, int blocks_per_bh, int allow_skip,
-    int walk_all) {
+    int tiles_last, int prev_blocks, int blocks_per_bh) {
   if constexpr (swa_mma_reg_ok<scalar_t>::value) {
     using mma_t = typename swa_mma_type<scalar_t>::type;
     using acc_t = typename swa_acc<scalar_t>::type;
@@ -529,18 +550,36 @@ __global__ void forward_kernel_mma_reg(
 
     extern __shared__ char swa_mma_reg_smem[];
     // Qs is PER WARP; Ks/Vs and the key index arrays are shared by the block.
-    mma_t* Qs_all = reinterpret_cast<mma_t*>(swa_mma_reg_smem);
+    // TWO key buffers (K, V and their index arrays): the spatial loop lists and
+    // cp.async-copies chunk c+1 into one while compute() reads chunk c from the
+    // other. The pointers below name the CURRENT buffer and are re-pointed per chunk.
+    // With swa_fwd_qalias the Q tiles live in buffer 1 (first written by the spatial
+    // loop's chunk 1, after barrier (a) - every warp has built q_frag by then).
+    const bool qalias = swa_fwd_qalias(BW, KC);
+    mma_t* smem0  = reinterpret_cast<mma_t*>(swa_mma_reg_smem);
+    mma_t* Ks0    = qalias ? smem0 : smem0 + (size_t)BW * TILE_ELEMS;
+    mma_t* Vs0    = Ks0 + KEY_ELEMS;
+    mma_t* Ks1    = Vs0 + KEY_ELEMS;
+    mma_t* Vs1    = Ks1 + KEY_ELEMS;
+    mma_t* Qs_all = qalias ? Ks1 : smem0;
     mma_t* Qs     = Qs_all + (size_t)warp * TILE_ELEMS;
-    mma_t* Ks     = Qs_all + (size_t)BW * TILE_ELEMS;
-    mma_t* Vs     = Ks + KEY_ELEMS;
-    int* qrows_all = reinterpret_cast<int*>(Vs + KEY_ELEMS);
+    mma_t* Ks     = Ks0;
+    mma_t* Vs     = Vs0;
+    int* qrows_all = reinterpret_cast<int*>(Vs1 + KEY_ELEMS);
     int* qrows     = qrows_all + warp * SWA_MMA_TILE;
-    int* kridx     = qrows_all + BW * SWA_MMA_TILE;
+    int* idx0      = qrows_all + BW * SWA_MMA_TILE;   // kridx|kclast|kcprev|kcrange
+    int* idx1      = idx0 + 3 * KC + 2;
+    int* kridx     = idx0;
     int* kclast    = kridx + KC;              // key coord on the last axis
     int* kcprev    = kclast + KC;             // key coord on the second-to-last
     // [min, max] of this chunk's second-to-last coordinate. See the per-warp
     // skip in compute() below.
     int* kcrange   = kcprev + KC;
+    auto set_buf = [&](int b) {
+        Ks = b ? Ks1 : Ks0;  Vs = b ? Vs1 : Vs0;
+        kridx = b ? idx1 : idx0;  kclast = kridx + KC;  kcprev = kclast + KC;
+        kcrange = kcprev + KC;
+    };
 
     // bh_base is the ROW index base, used only for L and D ([batch, heads, seq]).
     // q/k/v/output/grad_* are addressed by stride (see swa_row_base).
@@ -613,11 +652,12 @@ __global__ void forward_kernel_mma_reg(
     float l_st[2] = {0.0f, 0.0f};
 
     // The key box is staged ONCE by the whole block, then consumed by every warp.
-    // THREE barriers per chunk, each load-bearing with a single K/V buffer:
-    //   (1) thread 0's row indices visible before anyone stages;
+    // Register keys (synchronous, one K/V buffer) use three barriers per chunk:
+    //   (1) the row indices (written by threads tid < KC) visible before anyone stages;
     //   (2) staged K/V visible before any warp runs ldmatrix;
-    //   (3) every warp done with Ks/Vs/kclast/kcprev before thread 0 overwrites
-    //       them for the next chunk (at the end of compute()).
+    //   (3) every warp done with Ks/Vs/kclast/kcprev before they are overwritten
+    //       for the next chunk (at the end of compute()).
+    // The spatial phase below double-buffers instead (barriers listed there).
     auto stage_keys = [&]() {
         __syncthreads();     // (1) indices visible
         swa_mma_stage<scalar_t, mma_t>(k_ptr, Ks, v_ptr, Vs,
@@ -633,7 +673,7 @@ __global__ void forward_kernel_mma_reg(
         // WARP-UNIFORM, so skipping full-warp shuffles is safe. The barriers stay
         // OUTSIDE the branch, or the block deadlocks.
         bool active = true;
-        if (allow_skip && masked && BW > 1 && num_spatial_dims >= 2) {
+        if (masked && BW > 1 && num_spatial_dims >= 2) {
             const int cp_lo = kcrange[0], cp_hi = kcrange[1];
             active = !(cp_hi < wprev0 - window_size ||
                        cp_lo > wprev0 + TP - 1 + window_size);
@@ -682,11 +722,13 @@ __global__ void forward_kernel_mma_reg(
                     const int kp = kcprev[col];
                     const int dl = q_last - kl;
                     const int dp = q_prev_row - kp;
+                    // |d| <= w as ONE unsigned compare; kl >= 0 is implied by
+                    // col < n_keys (only pad entries, col >= n_keys, hold -1). The
+                    // score stays RAW: scale_log2 is folded into the exp2's FFMA.
                     const bool keep = q_valid && col < n_keys &&
-                        (!masked || (kl >= 0 &&
-                                     (dl < 0 ? -dl : dl) <= window_size &&
-                                     (dp < 0 ? -dp : dp) <= window_size));
-                    v4[n * 2 + e] = keep ? s[n][h * 2 + e] * scale_log2 : -INFINITY;
+                        (!masked || ((unsigned)(dl + window_size) <= (unsigned)(2 * window_size) &&
+                                     (unsigned)(dp + window_size) <= (unsigned)(2 * window_size)));
+                    v4[n * 2 + e] = keep ? s[n][h * 2 + e] : -INFINITY;
                 }
 
             float rmax = -INFINITY;
@@ -696,7 +738,7 @@ __global__ void forward_kernel_mma_reg(
             // reduction covers the whole KC-wide row.
             rmax = swa_quad_max(rmax);
             const float m_old = m_st[h];
-            const float m_new = fmaxf(m_old, rmax);
+            const float m_new = fmaxf(m_old, rmax * scale_log2);   // scale > 0: max commutes
             // All-masked chunk: leave the state alone rather than scaling the
             // accumulator by exp(-inf - -inf) = NaN.
             //
@@ -705,12 +747,11 @@ __global__ void forward_kernel_mma_reg(
             // OUT of the branch (undefined behaviour under a divergent predicate).
             const bool live = isfinite(m_new);
             if (live) {
-                const float alpha = isfinite(m_old) ? exp2f(m_old - m_new) : 0.0f;
+                // m_new is finite here, so exp2(-inf - m_new) = 0 covers both an
+                // empty old state and masked scores without isfinite tests.
+                const float alpha = exp2f(m_old - m_new);
                 #pragma unroll
-                for (int j = 0; j < 2 * NKT; ++j) {
-                    const float p = isfinite(v4[j]) ? exp2f(v4[j] - m_new) : 0.0f;
-                    v4[j] = p;
-                }
+                for (int j = 0; j < 2 * NKT; ++j) v4[j] = exp2f(fmaf(v4[j], scale_log2, -m_new));
                 m_st[h] = m_new;
                 // l_st holds this LANE's partial row sum, NOT the row sum. alpha is
                 // quad-uniform, so rescaling commutes with summing and a single
@@ -758,7 +799,7 @@ __global__ void forward_kernel_mma_reg(
 
     // ---- drive the chunk loop --------------------------------------------
     // Every thread runs the loop with a uniform trip count, so every warp reaches
-    // the same __syncthreads(). Thread 0 publishes the indices.
+    // the same __syncthreads().
     int filled = 0;
     auto submit = [&](int n, bool masked) {
         stage_keys();        // block-wide staging, with the barriers
@@ -781,7 +822,7 @@ __global__ void forward_kernel_mma_reg(
     if (num_spatial_dims > 0) {
         constexpr int STATIC_DIMS = RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 0)))));
         int ranges[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))], range_starts[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))];
-        int strides[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))], offsets[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))];
+        int strides[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))];
         compute_neighbor_ranges<STATIC_DIMS>(block_coords, spatial_dims, num_spatial_dims,
                                 window_size, ranges, range_starts);
         // Dilate the last two axes (16-query slab, BW warps); every other axis
@@ -799,44 +840,153 @@ __global__ void forward_kernel_mma_reg(
         int total = 1;
         for (int d = 0; d < (RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : num_spatial_dims)))))); ++d) total *= ranges[d];
         compute_strides<STATIC_DIMS>(spatial_dims, num_spatial_dims, strides);
-        int seq_key_idx = walk_begin<STATIC_DIMS>(range_starts, strides, num_spatial_dims, offsets);
-        int off_last = 0; const int range_last = ranges[last_ax];
-        for (int tt = 0; tt < total; ++tt) {
-            if (tid == 0) {
-                kridx[filled]  = num_registers + seq_key_idx;
-                kclast[filled] = range_starts[last_ax] + off_last;
-                // walk_carry maintains offsets[] for every axis except the last.
-                const int kp = (num_spatial_dims >= 2)
-                             ? range_starts[last_ax - 1] + offsets[last_ax - 1] : 0;
-                kcprev[filled] = kp;
-                // Running [min, max] over the chunk, for the per-warp skip.
-                if (filled == 0) { kcrange[0] = kp; kcrange[1] = kp; }
-                else {
-                    if (kp < kcrange[0]) kcrange[0] = kp;
-                    if (kp > kcrange[1]) kcrange[1] = kp;
+        // PARALLEL key listing. The key box is enumerated in the same order as the
+        // serial walk (last axis fastest), but key tt is decoded directly from tt
+        // (mixed radix over ranges[]), so every thread fills its own chunk entries
+        // instead of thread 0 walking the box one key at a time while the block
+        // waits (that walk was ~25-40% of the stall samples on sm_90).
+        constexpr int SD = STATIC_DIMS;
+        const int dims = SD ? SD : num_spatial_dims;
+        const int range_last = ranges[last_ax];
+        const int range_prev = (num_spatial_dims >= 2) ? ranges[last_ax - 1] : 1;
+        const int start_prev = (num_spatial_dims >= 2) ? range_starts[last_ax - 1] : 0;
+        const int slice = range_last * range_prev;   // keys per outer-axes cell
+        // DIVISION-FREE LISTING (static rank): each thread keeps the mixed-radix digits
+        // (last axis least significant, the order of the walk below) of its entries
+        // j = tid + e * nthreads and advances them by KC's digits with one carry per
+        // axis per chunk, instead of a dependent div/mod chain per entry per chunk
+        // (profiled on sm_86, 32^3 r2 hd64: the decode + kcrange lines were ~21% of
+        // this kernel's stalls). Restarts with a full decode if chunks are not listed in
+        // order. Digits are exact mod `total`, so every listed (j < n) entry matches
+        // the decode below.
+        constexpr int SDX = SD ? SD : 1;
+        constexpr int EMAX = (KC + 31) / 32;
+        int inc_dig[EMAX][SDX], inc_step[SDX];
+        int inc_next = -1;
+        auto inc_decode = [&](int g, int (&o)[SDX]) {
+            #pragma unroll
+            for (int d = SDX - 1; d >= 0; --d) { o[d] = g % ranges[d]; g /= ranges[d]; }
+        };
+        // List chunk c into the CURRENT buffer (every thread fills its own entries).
+        // Static ranks use the division-free digits; the generic rank (SD == 0)
+        // decodes each entry below.
+        auto list_chunk = [&](int c0, int n) {
+          if constexpr (SD != 0) {
+            if (c0 != inc_next) {
+                #pragma unroll
+                for (int e = 0; e < EMAX; ++e) inc_decode(c0 + tid + e * nthreads, inc_dig[e]);
+                inc_decode(KC, inc_step);
+            } else {
+                #pragma unroll
+                for (int e = 0; e < EMAX; ++e) {
+                    int carry = 0;
+                    #pragma unroll
+                    for (int d = SDX - 1; d >= 0; --d) {
+                        const int v = inc_dig[e][d] + inc_step[d] + carry;
+                        carry = (v >= ranges[d]) ? 1 : 0;
+                        inc_dig[e][d] = carry ? v - ranges[d] : v;
+                    }
                 }
             }
-            ++filled;
-            if (filled == KC) submit(KC, true);
-            // The walk runs on thread 0 only: its output is consumed inside
-            // `if (tid == 0)` above, and its arrays live in local memory. The trip
-            // count and `filled` stay uniform, so every thread still reaches the
-            // same submit() calls and barriers. Pays only in a multi-warp block;
-            // in a single-warp kernel it would just predicate lanes off.
-            // `walk_all` makes every thread run the walk.
-            if (walk_all || tid == 0) {
-                SWA_WALK_NEXT_RANK(STATIC_DIMS, seq_key_idx, off_last, range_last,
-                              ranges, strides, offsets, num_spatial_dims);
-            }
-        }
-        if (filled > 0) {
-            // Pad entries (kridx = -1) are masked by `col < n_keys` and must not
-            // widen kcrange.
-            if (tid == 0)
-                for (int j = filled; j < KC; ++j) {
+            inc_next = c0 + KC;
+            #pragma unroll
+            for (int e = 0; e < EMAX; ++e) {
+                const int j = tid + e * nthreads;
+                if (j >= KC) break;
+                if (j < n) {
+                    int lin = 0;
+                    #pragma unroll
+                    for (int d = 0; d < SDX; ++d) lin += (range_starts[d] + inc_dig[e][d]) * strides[d];
+                    kridx[j]  = num_registers + lin;
+                    kclast[j] = range_starts[SDX - 1] + inc_dig[e][SDX - 1];
+                    if constexpr (SDX >= 2) kcprev[j] = range_starts[SDX - 2] + inc_dig[e][SDX - 2];
+                    else kcprev[j] = 0;
+                } else {
                     kridx[j] = -1; kclast[j] = -1; kcprev[j] = -1;
                 }
-            submit(filled, true);
+            }
+            if (tid == 0) {   // entry e = 0 of thread 0 is index c0
+                if constexpr (SDX >= 2) {
+                    const int ol = inc_dig[0][SDX - 1], op = inc_dig[0][SDX - 2];
+                    if (ol + range_last * op + n - 1 < slice) {
+                        kcrange[0] = start_prev + op;
+                        kcrange[1] = start_prev + op + (ol + n - 1) / range_last;
+                    } else {
+                        kcrange[0] = start_prev; kcrange[1] = start_prev + range_prev - 1;
+                    }
+                } else { kcrange[0] = 0; kcrange[1] = 0; }
+            }
+          } else {
+            for (int j = tid; j < KC; j += nthreads) {
+                if (j < n) {
+                    int r_ = c0 + j;
+                    const int ol = r_ % range_last; r_ /= range_last;
+                    int lin = range_starts[last_ax] + ol;   // strides[last_ax] == 1
+                    int kp = 0;
+                    #pragma unroll
+                    for (int d = (SD ? SD : 8) - 2; d >= 0; --d) {
+                        if (d > dims - 2) continue;          // only for SD == 0
+                        const int o = r_ % ranges[d]; r_ /= ranges[d];
+                        lin += (range_starts[d] + o) * strides[d];
+                        if (d == last_ax - 1) kp = range_starts[d] + o;
+                    }
+                    kridx[j]  = num_registers + lin;
+                    kclast[j] = range_starts[last_ax] + ol;
+                    kcprev[j] = kp;
+                } else {
+                    // Pad entries are masked by `col < n_keys` (and cp.async zero-fills).
+                    kridx[j] = -1; kclast[j] = -1; kcprev[j] = -1;
+                }
+            }
+            // [min, max] of the chunk's second-to-last coordinate, for the per-warp
+            // skip. Within one outer cell that coordinate is non-decreasing in tt;
+            // a chunk that crosses a cell boundary holds the end of one cell and the
+            // start of the next, so its range is the whole prev range.
+            if (tid == 0) {
+                const int first = c0, last = c0 + n - 1;
+                if (num_spatial_dims < 2) { kcrange[0] = 0; kcrange[1] = 0; }
+                else if (first / slice == last / slice) {
+                    kcrange[0] = start_prev + (first / range_last) % range_prev;
+                    kcrange[1] = start_prev + (last / range_last) % range_prev;
+                } else {
+                    kcrange[0] = start_prev; kcrange[1] = start_prev + range_prev - 1;
+                }
+            }
+          }
+        };
+        // Issue chunk c's K/V copy into the CURRENT buffer (needs its kridx visible).
+        auto issue_chunk = [&]() {
+            swa_mma_stage_async<scalar_t, mma_t>(k_ptr, Ks, v_ptr, Vs, kridx, row_base,
+                                                 row_stride, HD, LDH, tid, nthreads, KC);
+            swa_cp_async_commit();
+        };
+        // DOUBLE-BUFFERED pipeline: chunk c+1 is listed and its copy in flight while
+        // compute() works on chunk c. Three barriers per chunk:
+        //   (a) c+1's indices visible before anyone issues its copy;
+        //   (b) chunk c's copy complete and visible before any warp reads it;
+        //   (c) end of compute(): every warp done with buffer c&1 before c+2 refills it.
+        const int nchunks = (total + KC - 1) / KC;
+        if (nchunks > 0) {
+            set_buf(0);
+            list_chunk(0, min(KC, total));
+            __syncthreads();
+            issue_chunk();
+            for (int c = 0; c < nchunks; ++c) {
+                const int b = c & 1;
+                if (c + 1 < nchunks) {
+                    set_buf(b ^ 1);
+                    list_chunk((c + 1) * KC, min(KC, total - (c + 1) * KC));
+                    __syncthreads();                 // (a)
+                    issue_chunk();
+                    swa_cp_async_wait<1>();          // chunk c landed (this thread's copies)
+                } else {
+                    swa_cp_async_wait<0>();
+                }
+                __syncthreads();                     // (b)
+                set_buf(b);
+                compute(min(KC, total - c * KC), true);   // ends with barrier (c)
+            }
+            set_buf(0);
         }
     }
 
@@ -877,755 +1027,6 @@ __global__ void forward_kernel_mma_reg(
 }
 
 // ===========================================================================
-// VOLUMETRIC FORWARD (rank 3/4 only): a THIRD dilated axis.
-//
-// forward_kernel_mma_reg dilates the last two axes; each block sits at one fixed
-// coordinate on every other axis. This kernel also dilates last_ax-2 ("depth") by
-// DL positions: the key box is walked once per chunk and a third per-key
-// coordinate (kcdepth) adds a third mask comparison. At rank 4, axis 0 is not
-// dilated.
-//
-// Cost: each of the DL depth slices keeps its OWN softmax state and output
-// accumulator for the whole chunk loop, so register use grows with DL.
-// Forward only; the backward uses the non-volumetric kernels.
-// ===========================================================================
-template <typename scalar_t, int HD, int NKT, int TP, int DL,
-          bool RANK3 = false, bool RANK4 = false>
-__global__ void forward_kernel_mma_reg_dl(
-    const scalar_t* __restrict__ q_ptr, const scalar_t* __restrict__ k_ptr,
-    const scalar_t* __restrict__ v_ptr,
-    scalar_t* __restrict__ output_ptr,
-    typename swa_acc<scalar_t>::type* __restrict__ l_ptr,
-    int batch_size, int heads, int seq_len, int head_dim,
-    int head_stride, int row_stride,
-    int num_registers, int window_size,
-    const int* __restrict__ spatial_dims, int num_spatial_dims,
-    int tiles_last, int prev_blocks, int depth_blocks, int blocks_per_bh) {
-  static_assert(RANK3 || RANK4, "forward_kernel_mma_reg_dl needs RANK3 or RANK4");
-  static_assert(DL >= 2, "DL == 1 degenerates to forward_kernel_mma_reg; use that instead");
-  if constexpr (swa_mma_reg_ok<scalar_t>::value) {
-    using mma_t = typename swa_mma_type<scalar_t>::type;
-    using acc_t = typename swa_acc<scalar_t>::type;
-
-    constexpr int KT  = HD / 16;
-    constexpr int OT  = HD / 8;
-    constexpr int LDH = HD + SWA_MMA_VEC;
-    constexpr int TILE_ELEMS = SWA_MMA_TILE * LDH;
-    constexpr int TL = SWA_MMA_TILE / TP;
-    static_assert(TP >= 1 && TP <= SWA_MMA_TILE && SWA_MMA_TILE % TP == 0,
-                  "TP must divide the 16-query tile");
-    constexpr int KC  = SWA_MMA_KEYS(NKT);
-    constexpr int KFR = NKT / 2;
-    constexpr int KEY_ELEMS = KC * LDH;
-    static_assert(NKT >= 2 && NKT % 2 == 0, "NKT must be even");
-    constexpr bool allow_skip = true;   // mma_skip is always 1 in production
-
-    const int BW   = blockDim.x / 32;
-    const int warp = threadIdx.x / 32;
-    const int lane = threadIdx.x % 32;
-    const int tid  = threadIdx.x;
-    const int nthreads = blockDim.x;
-
-    // RANK3/RANK4 guarantee num_spatial_dims >= 3, so "depth" (last_ax-2) and
-    // "prev" (last_ax-1) both exist.
-    const int last_ax  = RANK3 ? 2 : 3;
-    const int depth_ax = last_ax - 2;
-    const int G_last  = spatial_dims[last_ax];
-    const int G_prev  = spatial_dims[last_ax - 1];
-    const int G_depth = spatial_dims[depth_ax];
-
-    // blockIdx -> (bh, outer, depth block, prev block, last-axis tile).
-    const int bh = blockIdx.x / blocks_per_bh;
-    if (bh >= batch_size * heads) return;
-    int rest = blockIdx.x % blocks_per_bh;
-    const int tile_last = rest % tiles_last;   rest /= tiles_last;
-    const int prev_blk  = rest % prev_blocks;  rest /= prev_blocks;
-    const int depth_blk = rest % depth_blocks; rest /= depth_blocks;
-    const int outer_idx = rest;   // RANK4 only: axis 0, walked one-at-a-time as before
-
-    const int q_last0 = tile_last * TL;
-    const int prev0   = prev_blk * (BW * TP);
-    const int wprev0  = prev0 + warp * TP;
-    const int depth0  = depth_blk * DL;
-    const bool warp_active = (wprev0 < G_prev);
-
-    extern __shared__ char swa_mma_reg_smem[];
-    mma_t* Qs_all = reinterpret_cast<mma_t*>(swa_mma_reg_smem);
-    // Qs/qrows are per (warp, depth-slice): DL separate 16-query tiles per
-    // warp, all sharing the ONE staged key box below.
-    mma_t* Qs[DL];
-    #pragma unroll
-    for (int d = 0; d < DL; ++d) Qs[d] = Qs_all + ((size_t)warp * DL + d) * TILE_ELEMS;
-    mma_t* Ks = Qs_all + (size_t)BW * DL * TILE_ELEMS;
-    mma_t* Vs = Ks + KEY_ELEMS;
-    int* qrows_all = reinterpret_cast<int*>(Vs + KEY_ELEMS);
-    int* qrows[DL];
-    #pragma unroll
-    for (int d = 0; d < DL; ++d) qrows[d] = qrows_all + ((size_t)warp * DL + d) * SWA_MMA_TILE;
-    int* kridx    = qrows_all + (size_t)BW * DL * SWA_MMA_TILE;
-    int* kclast   = kridx + KC;
-    int* kcprev   = kclast + KC;
-    int* kcdepth  = kcprev + KC;     // NEW: key coord on the depth axis
-    int* kcrange  = kcdepth + KC;
-
-    const size_t bh_base = (size_t)bh * seq_len;
-    const size_t row_base = swa_row_base(bh, heads, seq_len, head_dim, head_stride);
-    const float scale      = 1.0f / sqrtf((float)HD);
-    const float scale_log2 = scale * 1.4426950408889634f;
-
-    // Coordinates of the BLOCK's base query; depth/prev/last are tile origins
-    // (depth0/prev0/q_last0).
-    int block_coords[RANK3 ? 3 : 4];
-    { int r_ = outer_idx;
-      for (int d = depth_ax - 1; d >= 0; --d) { block_coords[d] = r_ % spatial_dims[d]; r_ /= spatial_dims[d]; }
-      block_coords[depth_ax]     = depth0;
-      block_coords[last_ax - 1]  = prev0;
-      block_coords[last_ax]      = q_last0; }
-
-    // Linear index of this WARP's first query at depth slice 0; slice d's base is
-    // q_row_base0 + d*depth_stride.
-    int q_row_base0 = 0;
-    { int acc = 0;
-      for (int d = 0; d <= last_ax; ++d) {
-        const int c = (d == last_ax) ? 0
-                    : ((d == last_ax - 1) ? wprev0
-                    : ((d == depth_ax) ? depth0 : block_coords[d]));
-        acc = acc * spatial_dims[d] + c;
-      }
-      q_row_base0 = acc; }
-    const int depth_stride = G_prev * G_last;
-
-    #pragma unroll
-    for (int d = 0; d < DL; ++d) {
-        const bool d_valid = (depth0 + d) < G_depth;
-        if (lane < SWA_MMA_TILE) {
-            const int pofs = lane / TL, lofs = lane % TL;
-            const int ql = q_last0 + lofs;
-            const int qp = wprev0 + pofs;
-            qrows[d][lane] = (d_valid && warp_active && ql < G_last && qp < G_prev)
-                        ? (num_registers + q_row_base0 + d * depth_stride + pofs * G_last + ql) : -1;
-        }
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int d = 0; d < DL; ++d) {
-        swa_mma_stage<scalar_t, mma_t>(q_ptr, Qs[d], nullptr, nullptr,
-                                       qrows[d], row_base, row_stride, HD, LDH, lane);
-    }
-    __syncthreads();
-
-    uint32_t q_frag[DL][KT][4];
-    #pragma unroll
-    for (int d = 0; d < DL; ++d)
-        #pragma unroll
-        for (int kk = 0; kk < KT; ++kk)
-            swa_ldmatrix_x4(q_frag[d][kk],
-                            Qs[d] + (lane & 15) * LDH + ((lane >> 4) & 1) * 8 + kk * 16);
-
-    const int g = lane >> 2, t = lane & 3;
-    const int my_row[2] = {g, g + 8};
-
-    float acc_o[DL][OT][4];
-    float m_st[DL][2];
-    float l_st[DL][2];
-    #pragma unroll
-    for (int d = 0; d < DL; ++d) {
-        #pragma unroll
-        for (int o = 0; o < OT; ++o)
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) acc_o[d][o][i] = 0.0f;
-        m_st[d][0] = -INFINITY; m_st[d][1] = -INFINITY;
-        l_st[d][0] = 0.0f;      l_st[d][1] = 0.0f;
-    }
-
-    // Stages the chunk's K/V ONCE, shared by every (warp, depth slice).
-    auto stage_keys = [&]() {
-        __syncthreads();
-        swa_mma_stage<scalar_t, mma_t>(k_ptr, Ks, v_ptr, Vs,
-                                       kridx, row_base, row_stride, HD, LDH, tid,
-                                       nthreads, KC);
-        __syncthreads();
-    };
-
-    auto compute = [&](int n_keys, bool masked, int d) {
-        bool active = true;
-        if (allow_skip && masked && BW > 1) {
-            const int cp_lo = kcrange[0], cp_hi = kcrange[1];
-            active = !(cp_hi < wprev0 - window_size ||
-                       cp_lo > wprev0 + TP - 1 + window_size);
-        }
-        if (active) {
-        float s[NKT][4];
-        #pragma unroll
-        for (int n = 0; n < NKT; ++n) {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) s[n][i] = 0.0f;
-            #pragma unroll
-            for (int kk = 0; kk < KT; ++kk) {
-                uint32_t b[2];
-                swa_ldmatrix_x2(b, Ks + (n * 8 + (lane & 7)) * LDH
-                                     + kk * 16 + ((lane >> 3) & 1) * 8);
-                swa_mma_m16n8k16(s[n], q_frag[d][kk], b, s[n], (scalar_t*)nullptr);
-            }
-        }
-
-        const bool d_valid = (depth0 + d) < G_depth;
-        const int q_depth = depth0 + d;
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int rr = my_row[h];
-            const int q_last = q_last0 + (rr % TL);
-            const int q_prev_row = wprev0 + (rr / TL);
-            const bool q_valid = d_valid && warp_active && (q_last < G_last)
-                              && (q_prev_row < G_prev);
-            float v4[2 * NKT];
-            #pragma unroll
-            for (int n = 0; n < NKT; ++n)
-                #pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const int col = n * 8 + 2 * t + e;
-                    // THREE comparisons now: the key box is dilated on the
-                    // last axis, the second-to-last, AND depth.
-                    const int kl = kclast[col];
-                    const int kp = kcprev[col];
-                    const int kd = kcdepth[col];
-                    const int ddl = q_last - kl;
-                    const int ddp = q_prev_row - kp;
-                    const int ddd = q_depth - kd;
-                    const bool keep = q_valid && col < n_keys &&
-                        (!masked || (kl >= 0 &&
-                                     (ddl < 0 ? -ddl : ddl) <= window_size &&
-                                     (ddp < 0 ? -ddp : ddp) <= window_size &&
-                                     (ddd < 0 ? -ddd : ddd) <= window_size));
-                    v4[n * 2 + e] = keep ? s[n][h * 2 + e] * scale_log2 : -INFINITY;
-                }
-
-            float rmax = -INFINITY;
-            #pragma unroll
-            for (int j = 0; j < 2 * NKT; ++j) rmax = fmaxf(rmax, v4[j]);
-            rmax = swa_quad_max(rmax);
-            const float m_old = m_st[d][h];
-            const float m_new = fmaxf(m_old, rmax);
-            const bool live = isfinite(m_new);
-            if (live) {
-                const float alpha = isfinite(m_old) ? exp2f(m_old - m_new) : 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 2 * NKT; ++j) {
-                    const float p = isfinite(v4[j]) ? exp2f(v4[j] - m_new) : 0.0f;
-                    v4[j] = p;
-                }
-                m_st[d][h] = m_new;
-                float rsum = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 2 * NKT; ++j) rsum += v4[j];
-                l_st[d][h] = l_st[d][h] * alpha + rsum;
-                if (alpha != 1.0f) {
-                    #pragma unroll
-                    for (int o = 0; o < OT; ++o) {
-                        acc_o[d][o][h * 2 + 0] *= alpha;
-                        acc_o[d][o][h * 2 + 1] *= alpha;
-                    }
-                }
-            } else {
-                #pragma unroll
-                for (int j = 0; j < 2 * NKT; ++j) v4[j] = 0.0f;
-            }
-            #pragma unroll
-            for (int n = 0; n < NKT; ++n) {
-                s[n][h * 2 + 0] = v4[n * 2 + 0];
-                s[n][h * 2 + 1] = v4[n * 2 + 1];
-            }
-        }
-
-        #pragma unroll
-        for (int f = 0; f < KFR; ++f) {
-            uint32_t p_frag[4];
-            swa_acc_to_a_frag<scalar_t>(p_frag, s[2 * f], s[2 * f + 1]);
-            #pragma unroll
-            for (int o = 0; o < OT; ++o) {
-                uint32_t bv[2];
-                swa_ldmatrix_x2_trans(bv, Vs + (f * 16 + (lane & 7)
-                                                + ((lane >> 3) & 1) * 8) * LDH + o * 8);
-                swa_mma_m16n8k16(acc_o[d][o], p_frag, bv, acc_o[d][o], (scalar_t*)nullptr);
-            }
-        }
-        }   // if (active)
-    };
-
-    int filled = 0;
-    auto submit = [&](int n, bool masked) {
-        stage_keys();
-        // compute() only reads block-shared state and writes this thread's own
-        // acc_o[d]/m_st[d]/l_st[d], so ONE barrier after the whole d-loop protects
-        // the next chunk's stage_keys().
-        #pragma unroll
-        for (int d = 0; d < DL; ++d) compute(n, masked, d);
-        __syncthreads();
-        filled = 0;
-    };
-
-    for (int b0 = 0; b0 < num_registers; b0 += KC) {
-        const int n = min(KC, num_registers - b0);
-        if (tid < KC) {
-            kridx[tid]   = (tid < n) ? (b0 + tid) : -1;
-            kclast[tid]  = -1;
-            kcprev[tid]  = -1;
-            kcdepth[tid] = -1;
-        }
-        submit(n, /*masked=*/false);
-    }
-
-    {
-        constexpr int STATIC_DIMS = RANK3 ? 3 : 4;
-        int ranges[STATIC_DIMS], range_starts[STATIC_DIMS];
-        int strides[STATIC_DIMS], offsets[STATIC_DIMS];
-        compute_neighbor_ranges<STATIC_DIMS>(block_coords, spatial_dims, num_spatial_dims,
-                                window_size, ranges, range_starts);
-        // Dilate THREE axes: last (TL), second-to-last (BW*TP), and depth (DL).
-        // Every axis before depth keeps the window compute_neighbor_ranges produced.
-        {
-            const int lo = max(0, q_last0 - window_size);
-            const int hi = min(G_last, q_last0 + TL - 1 + window_size + 1);
-            range_starts[last_ax] = lo; ranges[last_ax] = hi - lo;
-        }
-        {
-            const int lo = max(0, prev0 - window_size);
-            const int hi = min(G_prev, prev0 + BW * TP - 1 + window_size + 1);
-            range_starts[last_ax - 1] = lo; ranges[last_ax - 1] = hi - lo;
-        }
-        {
-            const int lo = max(0, depth0 - window_size);
-            const int hi = min(G_depth, depth0 + DL - 1 + window_size + 1);
-            range_starts[depth_ax] = lo; ranges[depth_ax] = hi - lo;
-        }
-        int total = 1;
-        for (int d = 0; d < STATIC_DIMS; ++d) total *= ranges[d];
-        compute_strides<STATIC_DIMS>(spatial_dims, num_spatial_dims, strides);
-        int seq_key_idx = walk_begin<STATIC_DIMS>(range_starts, strides, num_spatial_dims, offsets);
-        int off_last = 0; const int range_last = ranges[last_ax];
-        for (int tt = 0; tt < total; ++tt) {
-            if (tid == 0) {
-                kridx[filled]  = num_registers + seq_key_idx;
-                kclast[filled] = range_starts[last_ax] + off_last;
-                const int kp = range_starts[last_ax - 1] + offsets[last_ax - 1];
-                kcprev[filled] = kp;
-                kcdepth[filled] = range_starts[depth_ax] + offsets[depth_ax];
-                if (filled == 0) { kcrange[0] = kp; kcrange[1] = kp; }
-                else {
-                    if (kp < kcrange[0]) kcrange[0] = kp;
-                    if (kp > kcrange[1]) kcrange[1] = kp;
-                }
-            }
-            ++filled;
-            if (filled == KC) submit(KC, true);
-            if (tid == 0) {
-                SWA_WALK_NEXT_RANK(STATIC_DIMS, seq_key_idx, off_last, range_last,
-                              ranges, strides, offsets, num_spatial_dims);
-            }
-        }
-        if (filled > 0) {
-            if (tid == 0)
-                for (int j = filled; j < KC; ++j) {
-                    kridx[j] = -1; kclast[j] = -1; kcprev[j] = -1; kcdepth[j] = -1;
-                }
-            submit(filled, true);
-        }
-    }
-
-    // ---- write out, once per depth-slice --------------------------------
-    #pragma unroll
-    for (int d = 0; d < DL; ++d) {
-        float l_row[2];
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) l_row[h] = swa_quad_sum(l_st[d][h]);
-
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int qi = qrows[d][my_row[h]];
-            if (qi < 0) continue;
-            const bool degenerate = (l_row[h] == 0.0f) || !isfinite(m_st[d][h]);
-            const float inv_l = degenerate ? 0.0f : 1.0f / l_row[h];
-            scalar_t* out = output_ptr + SWA_ROW(row_base, row_stride, qi);
-            #pragma unroll
-            for (int o = 0; o < OT; ++o) {
-                union { scalar_t h2[2]; uint32_t u; } pk;
-                pk.h2[0] = (scalar_t)(acc_o[d][o][h * 2 + 0] * inv_l);
-                pk.h2[1] = (scalar_t)(acc_o[d][o][h * 2 + 1] * inv_l);
-                *reinterpret_cast<uint32_t*>(out + o * 8 + 2 * t) = pk.u;
-            }
-            if (t == 0) {
-                acc_t* lp = l_ptr + (bh_base + (size_t)qi) * 2;
-                swa_l_store2(lp, (size_t)0, (acc_t)(m_st[d][h] * 0.6931471805599453f),
-                             (acc_t)l_row[h]);
-            }
-        }
-    }
-  }
-}
-
-// ===========================================================================
-// COOPERATIVE-BW FORWARD, SECOND AXIS (rank 4 only).
-//
-// forward_kernel_mma_reg shares one staged key box across BW warps stacked on the
-// prev axis. This kernel extends that to axis 0: the block's BW_prev*BW0 warps form
-// a 2-D grid, each still owning one TPxTL query tile (no extra registers), sharing
-// one key box dilated on THREE axes (last, prev, axis 0). Axis 1 ("depth") stays a
-// single value per block. Not combined with the DL tile.
-// ===========================================================================
-template <typename scalar_t, int HD, int NKT, int TP, int BW0>
-__global__ void forward_kernel_mma_reg_bw4(
-    const scalar_t* __restrict__ q_ptr, const scalar_t* __restrict__ k_ptr,
-    const scalar_t* __restrict__ v_ptr,
-    scalar_t* __restrict__ output_ptr,
-    typename swa_acc<scalar_t>::type* __restrict__ l_ptr,
-    int batch_size, int heads, int seq_len, int head_dim,
-    int head_stride, int row_stride,
-    int num_registers, int window_size,
-    const int* __restrict__ spatial_dims, int num_spatial_dims,
-    int tiles_last, int prev_blocks, int axis0_blocks, int blocks_per_bh) {
-  static_assert(BW0 >= 2, "BW0 == 1 degenerates to forward_kernel_mma_reg; use that instead");
-  if constexpr (swa_mma_reg_ok<scalar_t>::value) {
-    using mma_t = typename swa_mma_type<scalar_t>::type;
-    using acc_t = typename swa_acc<scalar_t>::type;
-
-    constexpr int KT  = HD / 16;
-    constexpr int OT  = HD / 8;
-    constexpr int LDH = HD + SWA_MMA_VEC;
-    constexpr int TILE_ELEMS = SWA_MMA_TILE * LDH;
-    constexpr int TL = SWA_MMA_TILE / TP;
-    static_assert(TP >= 1 && TP <= SWA_MMA_TILE && SWA_MMA_TILE % TP == 0,
-                  "TP must divide the 16-query tile");
-    constexpr int KC  = SWA_MMA_KEYS(NKT);
-    constexpr int KFR = NKT / 2;
-    constexpr int KEY_ELEMS = KC * LDH;
-    static_assert(NKT >= 2 && NKT % 2 == 0, "NKT must be even");
-    constexpr bool allow_skip = true;   // mma_skip is always 1 in production
-
-    // 2-D warp grid: BW0 (axis 0) x BW_prev (prev axis); every warp owns one
-    // TPxTL tile.
-    const int BW_prev = blockDim.x / 32 / BW0;
-    const int warp = threadIdx.x / 32;
-    const int warp_prev  = warp % BW_prev;
-    const int warp_axis0 = warp / BW_prev;
-    const int lane = threadIdx.x % 32;
-    const int tid  = threadIdx.x;
-    const int nthreads = blockDim.x;
-
-    // Rank 4 only: axis 3 = last, 2 = prev (BW_prev-dilated), 1 = "depth" (exact),
-    // 0 = axis0 (BW0-dilated).
-    const int last_ax = 3;
-    const int G_last  = spatial_dims[3];
-    const int G_prev  = spatial_dims[2];
-    // Axis 1 is never compared against, only decoded from blockIdx; its extent
-    // only matters for the host's grid sizing.
-    const int G0      = spatial_dims[0];   // axis0, now BW0-dilated
-
-    // blockIdx -> (bh, axis1 [exact], axis0 block, prev block, last tile).
-    const int bh = blockIdx.x / blocks_per_bh;
-    if (bh >= batch_size * heads) return;
-    int rest = blockIdx.x % blocks_per_bh;
-    const int tile_last  = rest % tiles_last;    rest /= tiles_last;
-    const int prev_blk   = rest % prev_blocks;   rest /= prev_blocks;
-    const int axis0_blk  = rest % axis0_blocks;  rest /= axis0_blocks;
-    const int axis1_val  = rest;                 // exact, < G1 by construction
-
-    const int q_last0 = tile_last * TL;
-    const int prev0    = prev_blk * (BW_prev * TP);
-    const int wprev0   = prev0 + warp_prev * TP;
-    const int axis0_0  = axis0_blk * BW0;
-    const int waxis0   = axis0_0 + warp_axis0;      // THIS warp's axis-0 position
-    const bool warp_active = (wprev0 < G_prev) && (waxis0 < G0);
-
-    extern __shared__ char swa_mma_bw4_smem[];
-    mma_t* Qs_all = reinterpret_cast<mma_t*>(swa_mma_bw4_smem);
-    mma_t* Qs     = Qs_all + (size_t)warp * TILE_ELEMS;      // per warp, NOT duplicated
-    mma_t* Ks     = Qs_all + (size_t)(BW_prev * BW0) * TILE_ELEMS;
-    mma_t* Vs     = Ks + KEY_ELEMS;
-    int* qrows_all = reinterpret_cast<int*>(Vs + KEY_ELEMS);
-    int* qrows     = qrows_all + warp * SWA_MMA_TILE;
-    int* kridx     = qrows_all + (size_t)(BW_prev * BW0) * SWA_MMA_TILE;
-    int* kclast    = kridx + KC;
-    int* kcprev    = kclast + KC;
-    int* kcaxis0   = kcprev + KC;     // NEW: key coord on axis 0
-    int* kcrange   = kcaxis0 + KC;    // [min,max] prev, for the prev-axis skip
-    int* kcaxis0range = kcrange + 2;  // [min,max] axis0, for the axis0 skip
-
-    const size_t bh_base = (size_t)bh * seq_len;
-    const size_t row_base = swa_row_base(bh, heads, seq_len, head_dim, head_stride);
-    const float scale      = 1.0f / sqrtf((float)HD);
-    const float scale_log2 = scale * 1.4426950408889634f;
-
-    // Coordinates of the BLOCK's base query. axis1 is exact (shared by every
-    // warp); axis0/prev/last are tile origins.
-    int block_coords[4];
-    block_coords[0] = axis0_0;
-    block_coords[1] = axis1_val;
-    block_coords[2] = prev0;
-    block_coords[3] = q_last0;
-
-    // Linear index of THIS WARP's first query: axis0 and prev are per-warp,
-    // axis1 is the same exact value for the whole block, last starts at 0.
-    int q_row_base = 0;
-    { int acc = 0;
-      for (int d = 0; d <= last_ax; ++d) {
-        const int c = (d == last_ax) ? 0
-                    : ((d == last_ax - 1) ? wprev0
-                    : ((d == 0) ? waxis0 : axis1_val));
-        acc = acc * spatial_dims[d] + c;
-      }
-      q_row_base = acc; }
-
-    if (lane < SWA_MMA_TILE) {
-        const int pofs = lane / TL, lofs = lane % TL;
-        const int ql = q_last0 + lofs;
-        const int qp = wprev0 + pofs;
-        qrows[lane] = (warp_active && ql < G_last && qp < G_prev)
-                    ? (num_registers + q_row_base + pofs * G_last + ql) : -1;
-    }
-    __syncthreads();
-    swa_mma_stage<scalar_t, mma_t>(q_ptr, Qs, nullptr, nullptr,
-                                   qrows, row_base, row_stride, HD, LDH, lane);
-    __syncthreads();
-
-    uint32_t q_frag[KT][4];
-    #pragma unroll
-    for (int kk = 0; kk < KT; ++kk)
-        swa_ldmatrix_x4(q_frag[kk],
-                        Qs + (lane & 15) * LDH + ((lane >> 4) & 1) * 8 + kk * 16);
-
-    const int g = lane >> 2, t = lane & 3;
-    const int my_row[2] = {g, g + 8};
-
-    float acc_o[OT][4];
-    #pragma unroll
-    for (int o = 0; o < OT; ++o)
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) acc_o[o][i] = 0.0f;
-    float m_st[2] = {-INFINITY, -INFINITY};
-    float l_st[2] = {0.0f, 0.0f};
-
-    auto stage_keys = [&]() {
-        __syncthreads();
-        swa_mma_stage<scalar_t, mma_t>(k_ptr, Ks, v_ptr, Vs,
-                                       kridx, row_base, row_stride, HD, LDH, tid,
-                                       nthreads, KC);
-        __syncthreads();
-    };
-
-    auto compute = [&](int n_keys, bool masked) {
-        // Per-warp skip on EITHER dilated axis (prev or axis0); same no-op argument
-        // as forward_kernel_mma_reg's version.
-        bool active = true;
-        if (allow_skip && masked) {
-            const int cp_lo = kcrange[0], cp_hi = kcrange[1];
-            const int a0_lo = kcaxis0range[0], a0_hi = kcaxis0range[1];
-            active = !(cp_lo > wprev0 + TP - 1 + window_size ||
-                       cp_hi < wprev0 - window_size ||
-                       a0_lo > waxis0 + window_size ||
-                       a0_hi < waxis0 - window_size);
-        }
-        if (active) {
-        float s[NKT][4];
-        #pragma unroll
-        for (int n = 0; n < NKT; ++n) {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) s[n][i] = 0.0f;
-            #pragma unroll
-            for (int kk = 0; kk < KT; ++kk) {
-                uint32_t b[2];
-                swa_ldmatrix_x2(b, Ks + (n * 8 + (lane & 7)) * LDH
-                                     + kk * 16 + ((lane >> 3) & 1) * 8);
-                swa_mma_m16n8k16(s[n], q_frag[kk], b, s[n], (scalar_t*)nullptr);
-            }
-        }
-
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int rr = my_row[h];
-            const int q_last = q_last0 + (rr % TL);
-            const int q_prev_row = wprev0 + (rr / TL);
-            const bool q_valid = warp_active && (q_last < G_last) && (q_prev_row < G_prev);
-            float v4[2 * NKT];
-            #pragma unroll
-            for (int n = 0; n < NKT; ++n)
-                #pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const int col = n * 8 + 2 * t + e;
-                    // THREE comparisons: last, prev, and axis0. Axis 1 needs none:
-                    // its window was never widened.
-                    const int kl = kclast[col];
-                    const int kp = kcprev[col];
-                    const int ka = kcaxis0[col];
-                    const int dl = q_last - kl;
-                    const int dp = q_prev_row - kp;
-                    const int da = waxis0 - ka;
-                    const bool keep = q_valid && col < n_keys &&
-                        (!masked || (kl >= 0 &&
-                                     (dl < 0 ? -dl : dl) <= window_size &&
-                                     (dp < 0 ? -dp : dp) <= window_size &&
-                                     (da < 0 ? -da : da) <= window_size));
-                    v4[n * 2 + e] = keep ? s[n][h * 2 + e] * scale_log2 : -INFINITY;
-                }
-
-            float rmax = -INFINITY;
-            #pragma unroll
-            for (int j = 0; j < 2 * NKT; ++j) rmax = fmaxf(rmax, v4[j]);
-            rmax = swa_quad_max(rmax);
-            const float m_old = m_st[h];
-            const float m_new = fmaxf(m_old, rmax);
-            const bool live = isfinite(m_new);
-            if (live) {
-                const float alpha = isfinite(m_old) ? exp2f(m_old - m_new) : 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 2 * NKT; ++j) {
-                    const float p = isfinite(v4[j]) ? exp2f(v4[j] - m_new) : 0.0f;
-                    v4[j] = p;
-                }
-                m_st[h] = m_new;
-                float rsum = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 2 * NKT; ++j) rsum += v4[j];
-                l_st[h] = l_st[h] * alpha + rsum;
-                if (alpha != 1.0f) {
-                    #pragma unroll
-                    for (int o = 0; o < OT; ++o) {
-                        acc_o[o][h * 2 + 0] *= alpha;
-                        acc_o[o][h * 2 + 1] *= alpha;
-                    }
-                }
-            } else {
-                #pragma unroll
-                for (int j = 0; j < 2 * NKT; ++j) v4[j] = 0.0f;
-            }
-            #pragma unroll
-            for (int n = 0; n < NKT; ++n) {
-                s[n][h * 2 + 0] = v4[n * 2 + 0];
-                s[n][h * 2 + 1] = v4[n * 2 + 1];
-            }
-        }
-
-        #pragma unroll
-        for (int f = 0; f < KFR; ++f) {
-            uint32_t p_frag[4];
-            swa_acc_to_a_frag<scalar_t>(p_frag, s[2 * f], s[2 * f + 1]);
-            #pragma unroll
-            for (int o = 0; o < OT; ++o) {
-                uint32_t bv[2];
-                swa_ldmatrix_x2_trans(bv, Vs + (f * 16 + (lane & 7)
-                                                + ((lane >> 3) & 1) * 8) * LDH + o * 8);
-                swa_mma_m16n8k16(acc_o[o], p_frag, bv, acc_o[o], (scalar_t*)nullptr);
-            }
-        }
-        }   // if (active)
-        __syncthreads();
-    };
-
-    int filled = 0;
-    auto submit = [&](int n, bool masked) {
-        stage_keys();
-        compute(n, masked);
-        filled = 0;
-    };
-
-    for (int b0 = 0; b0 < num_registers; b0 += KC) {
-        const int n = min(KC, num_registers - b0);
-        if (tid < KC) {
-            kridx[tid]   = (tid < n) ? (b0 + tid) : -1;
-            kclast[tid]  = -1;
-            kcprev[tid]  = -1;
-            kcaxis0[tid] = -1;
-        }
-        submit(n, /*masked=*/false);
-    }
-
-    {
-        constexpr int STATIC_DIMS = 4;
-        int ranges[4], range_starts[4], strides[4], offsets[4];
-        compute_neighbor_ranges<STATIC_DIMS>(block_coords, spatial_dims, num_spatial_dims,
-                                window_size, ranges, range_starts);
-        // Dilate THREE axes: last (TL), prev (BW_prev*TP), and axis0 (BW0). Axis 1
-        // keeps its exact window, so it needs no mask comparison.
-        {
-            const int lo = max(0, q_last0 - window_size);
-            const int hi = min(G_last, q_last0 + TL - 1 + window_size + 1);
-            range_starts[3] = lo; ranges[3] = hi - lo;
-        }
-        {
-            const int lo = max(0, prev0 - window_size);
-            const int hi = min(G_prev, prev0 + BW_prev * TP - 1 + window_size + 1);
-            range_starts[2] = lo; ranges[2] = hi - lo;
-        }
-        {
-            const int lo = max(0, axis0_0 - window_size);
-            const int hi = min(G0, axis0_0 + BW0 - 1 + window_size + 1);
-            range_starts[0] = lo; ranges[0] = hi - lo;
-        }
-        int total = ranges[0] * ranges[1] * ranges[2] * ranges[3];
-        compute_strides<STATIC_DIMS>(spatial_dims, num_spatial_dims, strides);
-        int seq_key_idx = walk_begin<STATIC_DIMS>(range_starts, strides, num_spatial_dims, offsets);
-        int off_last = 0; const int range_last = ranges[3];
-        for (int tt = 0; tt < total; ++tt) {
-            if (tid == 0) {
-                kridx[filled]  = num_registers + seq_key_idx;
-                kclast[filled] = range_starts[3] + off_last;
-                const int kp = range_starts[2] + offsets[2];
-                kcprev[filled] = kp;
-                const int ka = range_starts[0] + offsets[0];
-                kcaxis0[filled] = ka;
-                if (filled == 0) {
-                    kcrange[0] = kp; kcrange[1] = kp;
-                    kcaxis0range[0] = ka; kcaxis0range[1] = ka;
-                } else {
-                    if (kp < kcrange[0]) kcrange[0] = kp;
-                    if (kp > kcrange[1]) kcrange[1] = kp;
-                    if (ka < kcaxis0range[0]) kcaxis0range[0] = ka;
-                    if (ka > kcaxis0range[1]) kcaxis0range[1] = ka;
-                }
-            }
-            ++filled;
-            if (filled == KC) submit(KC, true);
-            if (tid == 0) {
-                SWA_WALK_NEXT_RANK(STATIC_DIMS, seq_key_idx, off_last, range_last,
-                              ranges, strides, offsets, num_spatial_dims);
-            }
-        }
-        if (filled > 0) {
-            if (tid == 0)
-                for (int j = filled; j < KC; ++j) {
-                    kridx[j] = -1; kclast[j] = -1; kcprev[j] = -1; kcaxis0[j] = -1;
-                }
-            submit(filled, true);
-        }
-    }
-
-    float l_row[2];
-    #pragma unroll
-    for (int h = 0; h < 2; ++h) l_row[h] = swa_quad_sum(l_st[h]);
-
-    #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const int qi = qrows[my_row[h]];
-        if (qi < 0) continue;
-        const bool degenerate = (l_row[h] == 0.0f) || !isfinite(m_st[h]);
-        const float inv_l = degenerate ? 0.0f : 1.0f / l_row[h];
-        scalar_t* out = output_ptr + SWA_ROW(row_base, row_stride, qi);
-        #pragma unroll
-        for (int o = 0; o < OT; ++o) {
-            union { scalar_t h2[2]; uint32_t u; } pk;
-            pk.h2[0] = (scalar_t)(acc_o[o][h * 2 + 0] * inv_l);
-            pk.h2[1] = (scalar_t)(acc_o[o][h * 2 + 1] * inv_l);
-            *reinterpret_cast<uint32_t*>(out + o * 8 + 2 * t) = pk.u;
-        }
-        if (t == 0) {
-            acc_t* lp = l_ptr + (bh_base + (size_t)qi) * 2;
-            swa_l_store2(lp, (size_t)0, (acc_t)(m_st[h] * 0.6931471805599453f),
-                         (acc_t)l_row[h]);
-        }
-    }
-  }
-}
-
-// ===========================================================================
 // REGISTER-RESIDENT BACKWARD (raw mma.m16n8k16), no shared-memory round trip:
 //
 //   dQ pass (rows = queries, cols = keys)
@@ -1644,7 +1045,7 @@ __global__ void forward_kernel_mma_reg_bw4(
 // registers) in dQ; per COLUMN in dK/dV, read per chunk from shared arrays.
 // ===========================================================================
 
-// Per-WARP slab for the non-cooperative dQ kernel (BW == 1).
+// Per-WARP slab for the register dQ kernels (perwarp and TPxTL).
 __host__ __device__ static inline size_t swa_mma_bdq_reg_smem(int head_dim) {
     // Qs, dOs, Ks, Vs (no Ss/Ts/dQs: all in registers). SWA_MMA_ROWIDX_BYTES
     // covers qrows + krows + kcoord; kcprev is added because a TPxTL tile's key box
@@ -1653,30 +1054,40 @@ __host__ __device__ static inline size_t swa_mma_bdq_reg_smem(int head_dim) {
          + SWA_MMA_ROWIDX_BYTES + (size_t)SWA_MMA_TILE * sizeof(int);
 }
 
-// Volumetric variant: Qs/dOs/qrows get DL copies (one per depth slice);
-// Ks/Vs/krows/kclast/kcprev/kcdepth stay ONE shared stage. Per WARP.
-__host__ __device__ static inline size_t swa_mma_bdq_reg_smem_dl(int head_dim, int dl) {
-    return (size_t)(2 * dl * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2   // Qs+dOs per slice
-         + (size_t)(2 * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2        // Ks, Vs shared
-         + (size_t)(dl * SWA_MMA_TILE) * sizeof(int)                    // qrows per slice
-         + (size_t)(3 * SWA_MMA_TILE) * sizeof(int)                     // krows, kclast, kcprev
-         + (size_t)SWA_MMA_TILE * sizeof(int);                          // kcdepth
-}
+// The dKV cp.async pipeline (second Q/dO buffer per warp) runs only from this
+// compute capability (x100) up. It was measured on sm_90 (228 KB smem/SM); on
+// 100 KB/SM parts (sm_86) the larger per-warp footprint lowers residency.
+// Host and device must agree on the per-warp stride: the kernel derives it from
+// SWA_DKV_PIPE_ARCH, the host from swa_device_arch_x100() (see the dkv_pipe
+// sizing in swa_backward_typed).
+#ifndef SWA_DKV_PIPE_MIN_ARCH
+#define SWA_DKV_PIPE_MIN_ARCH 900
+#endif
+#if defined(__CUDA_ARCH__)
+#define SWA_DKV_PIPE_ARCH (__CUDA_ARCH__ >= SWA_DKV_PIPE_MIN_ARCH)
+#else
+#define SWA_DKV_PIPE_ARCH 1
+#endif
 
-
-__host__ __device__ static inline size_t swa_mma_bdkv_reg_smem(int head_dim) {
-    // Ks, Vs, Qs, dOs + per-column softmax state (m, l, D) for the chunk, plus
-    // qcprev: with a 2-D KEY tile, a query's second-to-last coordinate is published
-    // alongside its last one (as the forward's kcprev).
+__host__ __device__ static inline size_t swa_mma_bdkv_reg_smem(int head_dim, bool pipelined) {
+    // Ks, Vs, Qs, dOs + per-column softmax state for the chunk (qm = log2-domain
+    // LSE, qd = D), krows/qrows/qcoord (SWA_MMA_ROWIDX_BYTES), plus qcprev: with a
+    // 2-D KEY tile, a query's second-to-last coordinate is published alongside its
+    // last one (as the forward's kcprev).
+    // + a SECOND Qs/dOs and qrows/qcoord/qcprev buffer for the double-buffered
+    // query pipeline (appended; the base part is a multiple of 16 bytes, so the
+    // second buffer stays 16-byte aligned for cp.async and ldmatrix).
     return (size_t)(4 * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2
-         + (size_t)(3 * SWA_MMA_TILE) * sizeof(float)
-         + SWA_MMA_ROWIDX_BYTES + (size_t)SWA_MMA_TILE * sizeof(int);
+         + (size_t)(2 * SWA_MMA_TILE) * sizeof(float)
+         + SWA_MMA_ROWIDX_BYTES + (size_t)SWA_MMA_TILE * sizeof(int)
+         + (pipelined ? (size_t)(2 * SWA_MMA_TILE * SWA_MMA_LDH(head_dim)) * 2
+                        + (size_t)(3 * SWA_MMA_TILE) * sizeof(int) : 0);
 }
 
-// dQ with a 1x16 query strip. RANK1/2/3 let ptxas scalarize the walk; ranks 4+
-// use the TPxTL kernel below. Rank 1 (no second-to-last axis) always lands here,
-// at every head_dim (see SWA_LAUNCH_BDQ_REG in kernel_impl.cuh).
-template <typename scalar_t, int HD, bool RANK1 = false, bool RANK2 = false, bool RANK3 = false>
+// dQ with a 1x16 query strip, for rank 1 (no second-to-last axis to tile; RANK1
+// makes its walk compile-time) and the generic ranks 7/8. Ranks 2-6 use the TPxTL
+// kernel below (see SWA_LAUNCH_BDQ_REG in kernel_impl.cuh).
+template <typename scalar_t, int HD, bool RANK1 = false>
 __global__ void backward_dq_kernel_mma_reg_perwarp(
     const scalar_t* __restrict__ go_ptr,
     const scalar_t* __restrict__ q_ptr, const scalar_t* __restrict__ k_ptr,
@@ -1714,7 +1125,7 @@ __global__ void backward_dq_kernel_mma_reg_perwarp(
     int* krows  = qrows + SWA_MMA_TILE;
     int* kcoord = krows + SWA_MMA_TILE;
 
-    const int last_ax = RANK1 ? 0 : (RANK2 ? 1 : (RANK3 ? 2 : num_spatial_dims - 1));
+    const int last_ax = RANK1 ? 0 : num_spatial_dims - 1;
     const int G_last = spatial_dims[last_ax];
     const int row = tile_id / tiles_per_row;
     const int tile_in_row = tile_id % tiles_per_row;
@@ -1725,7 +1136,7 @@ __global__ void backward_dq_kernel_mma_reg_perwarp(
     const float scale_log2 = scale * 1.4426950408889634f;
     const float LOG2E      = 1.4426950408889634f;
 
-    int query_coords[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : 8))];
+    int query_coords[RANK1 ? 1 : 8];
     { int r_ = row;
       for (int d = last_ax - 1; d >= 0; --d) { query_coords[d] = r_ % spatial_dims[d]; r_ /= spatial_dims[d]; }
       query_coords[last_ax] = q_last0; }
@@ -1752,7 +1163,7 @@ __global__ void backward_dq_kernel_mma_reg_perwarp(
 
     // Per-ROW softmax state, straight into registers. m arrives in natural units
     // from L and is converted to log2 once, to match the forward's exp2 form.
-    float m2[2], inv_l[2], dsum[2];
+    float m2[2], dsum[2];
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
         const int qi = qrows[my_row[h]];
@@ -1761,10 +1172,10 @@ __global__ void backward_dq_kernel_mma_reg_perwarp(
             swa_l_load2(l_ptr, (size_t)(bh_base + (size_t)qi) * 2, l_m, l_l);
             const float m = (float)l_m;
             const float l = (float)l_l;
-            m2[h]    = isfinite(m) ? m * LOG2E : -INFINITY;
-            inv_l[h] = (l != 0.0f) ? 1.0f / l : 0.0f;
+            // log2-domain LSE: p = exp2(s * scale_log2 - lse2), one FFMA + MUFU.
+            m2[h]    = (isfinite(m) && l != 0.0f) ? fmaf(m, LOG2E, __log2f(l)) : -INFINITY;
             dsum[h]  = (float)d_ptr[bh_base + (size_t)qi];
-        } else { m2[h] = -INFINITY; inv_l[h] = 0.0f; dsum[h] = 0.0f; }
+        } else { m2[h] = -INFINITY; dsum[h] = 0.0f; }
     }
 
     float acc_dq[OT][4];
@@ -1811,7 +1222,7 @@ __global__ void backward_dq_kernel_mma_reg_perwarp(
                     const bool keep = q_valid && col < n_keys &&
                         (!masked || (kl >= 0 && (dl < 0 ? -dl : dl) <= window_size));
                     if (!keep) { s[n][i] = 0.0f; continue; }
-                    const float p = exp2f(s[n][i] * scale_log2 - m2[h]) * inv_l[h];
+                    const float p = exp2f(fmaf(s[n][i], scale_log2, -m2[h]));
                     s[n][i] = p * (dp[n][i] - dsum[h]) * scale;
                 }
         }
@@ -1838,34 +1249,43 @@ __global__ void backward_dq_kernel_mma_reg_perwarp(
         chunk(n, /*masked=*/false);
     }
     if (num_spatial_dims > 0) {
-        constexpr int STATIC_DIMS = RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : 0));
-        int ranges[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : 8))], range_starts[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : 8))];
-        int strides[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : 8))], offsets[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : 8))];
+        constexpr int STATIC_DIMS = RANK1 ? 1 : 0;
+        int ranges[RANK1 ? 1 : 8], range_starts[RANK1 ? 1 : 8];
+        int strides[RANK1 ? 1 : 8];
         compute_neighbor_ranges<STATIC_DIMS>(query_coords, spatial_dims, num_spatial_dims,
                                 window_size, ranges, range_starts);
         const int lo = max(0, q_last0 - window_size);
         const int hi = min(G_last, q_last0 + SWA_MMA_TILE - 1 + window_size + 1);
         range_starts[last_ax] = lo; ranges[last_ax] = hi - lo;
         int total = 1;
-        for (int d = 0; d < (RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : num_spatial_dims))); ++d) total *= ranges[d];
+        for (int d = 0; d < (RANK1 ? 1 : num_spatial_dims); ++d) total *= ranges[d];
         compute_strides<STATIC_DIMS>(spatial_dims, num_spatial_dims, strides);
-        int seq_key_idx = walk_begin<STATIC_DIMS>(range_starts, strides, num_spatial_dims, offsets);
-        int off_last = 0; const int range_last = ranges[last_ax];
-        int filled = 0;
-        for (int tt = 0; tt < total; ++tt) {
-            if (lane == 0) {
-                krows[filled]  = num_registers + seq_key_idx;
-                kcoord[filled] = range_starts[last_ax] + off_last;
+        // PARALLEL key listing (same order as the serial walk, last axis fastest):
+        // lane j decodes key c0 + j directly. See forward_kernel_mma_reg.
+        constexpr int SD = STATIC_DIMS;
+        const int walk_dims = SD ? SD : num_spatial_dims;
+        const int range_last = ranges[last_ax];
+        for (int c0 = 0; c0 < total; c0 += SWA_MMA_TILE) {
+            const int n = min(SWA_MMA_TILE, total - c0);
+            __syncwarp();    // every lane done reading the previous chunk's entries
+            if (lane < SWA_MMA_TILE) {
+                if (lane < n) {
+                    int r_ = c0 + lane;
+                    const int ol = r_ % range_last; r_ /= range_last;
+                    int lin = range_starts[last_ax] + ol;   // strides[last_ax] == 1
+                    #pragma unroll
+                    for (int d = (SD ? SD : 8) - 2; d >= 0; --d) {
+                        if (d > walk_dims - 2) continue;     // only for SD == 0
+                        const int o = r_ % ranges[d]; r_ /= ranges[d];
+                        lin += (range_starts[d] + o) * strides[d];
+                    }
+                    krows[lane]  = num_registers + lin;
+                    kcoord[lane] = range_starts[last_ax] + ol;
+                } else {
+                    krows[lane] = -1; kcoord[lane] = -1;
+                }
             }
-            ++filled;
-            if (filled == SWA_MMA_TILE) { chunk(filled, true); filled = 0; }
-            SWA_WALK_NEXT_RANK(STATIC_DIMS, seq_key_idx, off_last, range_last,
-                          ranges, strides, offsets, num_spatial_dims);
-        }
-        if (filled > 0) {
-            if (lane == 0)
-                for (int j = filled; j < SWA_MMA_TILE; ++j) { krows[j] = -1; kcoord[j] = -1; }
-            chunk(filled, true);
+            chunk(n, true);  // starts with __syncwarp(): entries visible
         }
     }
 
@@ -1894,8 +1314,8 @@ __global__ void backward_dq_kernel_mma_reg_perwarp(
 // (see SWA_LAUNCH_BDQ_REG in kernel_impl.cuh); the dilation only touches the last
 // two axes, so one kernel body covers ranks 2-6.
 // ---------------------------------------------------------------------------
-template <typename scalar_t, int HD, int TP, bool PREV_MASK = (TP > 1), bool RANK2 = false, bool RANK3 = false, bool RANK4 = false,
-          bool RANK5 = false, bool RANK6 = false>
+template <typename scalar_t, int HD, int TP, bool RANK2 = false, bool RANK3 = false,
+          bool RANK4 = false, bool RANK5 = false, bool RANK6 = false>
 __global__ void backward_dq_kernel_mma_reg_tp(
     const scalar_t* __restrict__ go_ptr,
     const scalar_t* __restrict__ q_ptr, const scalar_t* __restrict__ k_ptr,
@@ -1907,7 +1327,9 @@ __global__ void backward_dq_kernel_mma_reg_tp(
     int head_stride, int row_stride,
     int num_registers, int window_size,
     const int* __restrict__ spatial_dims, int num_spatial_dims,
-    int tiles_per_row, int num_tiles_total, int prev_blocks) {
+    int tiles_per_row, int num_tiles_total, int prev_blocks,
+    float* __restrict__ reg_dk_slots = nullptr, float* __restrict__ reg_dv_slots = nullptr,
+    int reg_slots = 0) {
   if constexpr (swa_mma_reg_ok<scalar_t>::value) {
     using mma_t = typename swa_mma_type<scalar_t>::type;
 
@@ -1917,6 +1339,9 @@ __global__ void backward_dq_kernel_mma_reg_tp(
     // QUERY tile is TP x TL, mirroring the forward's and dKV's TPxTL tile.
     constexpr int TL = SWA_MMA_TILE / TP;
     static_assert(TP >= 1 && SWA_MMA_TILE % TP == 0, "TP must divide 16");
+    // The second-to-last-axis window test is only load-bearing when the tile spans
+    // more than one row of that axis (see backward_dkv_kernel_mma_reg).
+    constexpr bool PREV_MASK = TP > 1;
 
     const int warp_in_block = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
@@ -1927,12 +1352,13 @@ __global__ void backward_dq_kernel_mma_reg_tp(
     if (bh >= batch_size * heads) return;
 
     extern __shared__ char swa_bdq_reg_smem[];
+    constexpr int TILE_E = SWA_MMA_TILE * LDH;
     char* base = swa_bdq_reg_smem + (size_t)warp_in_block * swa_mma_bdq_reg_smem(HD);
     mma_t* Qs  = reinterpret_cast<mma_t*>(base);
-    mma_t* dOs = Qs + SWA_MMA_TILE * LDH;
-    mma_t* Ks  = dOs + SWA_MMA_TILE * LDH;
-    mma_t* Vs  = Ks + SWA_MMA_TILE * LDH;
-    int* qrows  = reinterpret_cast<int*>(Vs + SWA_MMA_TILE * LDH);
+    mma_t* dOs = Qs + TILE_E;
+    mma_t* Ks  = dOs + TILE_E;
+    mma_t* Vs  = Ks + TILE_E;
+    int* qrows  = reinterpret_cast<int*>(Vs + TILE_E);
     int* krows  = qrows + SWA_MMA_TILE;
     int* kclast = krows + SWA_MMA_TILE;   // key coord on the last axis
     int* kcprev = kclast + SWA_MMA_TILE;  // key coord on the second-to-last axis
@@ -1997,7 +1423,7 @@ __global__ void backward_dq_kernel_mma_reg_tp(
 
     // Per-ROW softmax state, straight into registers - unaffected by the
     // tile's row/col split since qrows already holds the final linear index.
-    float m2[2], inv_l[2], dsum[2];
+    float m2[2], dsum[2];
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
         const int qi = qrows[my_row[h]];
@@ -2006,10 +1432,10 @@ __global__ void backward_dq_kernel_mma_reg_tp(
             swa_l_load2(l_ptr, (size_t)(bh_base + (size_t)qi) * 2, l_m, l_l);
             const float m = (float)l_m;
             const float l = (float)l_l;
-            m2[h]    = isfinite(m) ? m * LOG2E : -INFINITY;
-            inv_l[h] = (l != 0.0f) ? 1.0f / l : 0.0f;
+            // log2-domain LSE: p = exp2(s * scale_log2 - lse2), one FFMA + MUFU.
+            m2[h]    = (isfinite(m) && l != 0.0f) ? fmaf(m, LOG2E, __log2f(l)) : -INFINITY;
             dsum[h]  = (float)d_ptr[bh_base + (size_t)qi];
-        } else { m2[h] = -INFINITY; inv_l[h] = 0.0f; dsum[h] = 0.0f; }
+        } else { m2[h] = -INFINITY; dsum[h] = 0.0f; }
     }
 
     float acc_dq[OT][4];
@@ -2018,12 +1444,17 @@ __global__ void backward_dq_kernel_mma_reg_tp(
         #pragma unroll
         for (int i = 0; i < 4; ++i) acc_dq[o][i] = 0.0f;
 
-    auto chunk = [&](int n_keys, bool masked) {
-        __syncwarp();
-        swa_mma_stage<scalar_t, mma_t>(k_ptr, Ks, v_ptr, Vs,
-                                       krows, row_base, row_stride, HD, LDH, lane);
-        __syncwarp();
-
+    // body(): the chunk's math on the staged Ks/Vs (+ kclast/kcprev); chunk() =
+    // synchronous staging + body().
+    // REGISTER dK/dV FUSION (reg_dk_slots != nullptr): on the
+    // register-key chunk this tile's P and dS (16 queries x <=16 register keys) are
+    // exactly the tile's contribution to the register keys' dV = P^T dO and
+    // dK = dS^T Q. They go through smem (P into Vs once dP is done, dS into Ks once
+    // dQ is done) and two transposed MMAs, and are atomically added into one of
+    // reg_slots fp32 partial buffers (slot = warp % reg_slots; bounded contention).
+    // merge_register_dkv_kernel sums the slots, replacing the spatial-query part of
+    // backward_dkv_registers_kernel_grouped.
+    auto body = [&](int n_keys, bool masked, bool fuse = false) {
         float s[2][4], dp[2][4];
         #pragma unroll
         for (int n = 0; n < 2; ++n) {
@@ -2039,6 +1470,7 @@ __global__ void backward_dq_kernel_mma_reg_tp(
                 swa_mma_m16n8k16(dp[n], do_frag[kk], bv, dp[n], (scalar_t*)nullptr);
             }
         }
+        if (fuse) __syncwarp();   // every lane's ldmatrix of Vs done: Vs becomes Ps
 
         // dS = P * (dP - D) * scale, in registers. TWO mask comparisons: the key
         // box is dilated on the last AND the second-to-last axis (see PREV_MASK).
@@ -2063,8 +1495,13 @@ __global__ void backward_dq_kernel_mma_reg_tp(
                         in_win = in_win && (dprev < 0 ? -dprev : dprev) <= window_size;
                     }
                     const bool keep = q_valid && col < n_keys && (!masked || in_win);
-                    if (!keep) { s[n][i] = 0.0f; continue; }
-                    const float p = exp2f(s[n][i] * scale_log2 - m2[h]) * inv_l[h];
+                    if (!keep) {
+                        s[n][i] = 0.0f;
+                        if (fuse) Vs[rr * LDH + col] = swa_mma_cvt(0.0f, (mma_t*)nullptr);
+                        continue;
+                    }
+                    const float p = exp2f(fmaf(s[n][i], scale_log2, -m2[h]));
+                    if (fuse) Vs[rr * LDH + col] = swa_mma_cvt(p, (mma_t*)nullptr);
                     s[n][i] = p * (dp[n][i] - dsum[h]) * scale;
                 }
         }
@@ -2080,6 +1517,60 @@ __global__ void backward_dq_kernel_mma_reg_tp(
             swa_ldmatrix_x2_trans(bk, Ks + ((lane & 7) + ((lane >> 3) & 1) * 8) * LDH + o * 8);
             swa_mma_m16n8k16(acc_dq[o], ds_frag, bk, acc_dq[o], (scalar_t*)nullptr);
         }
+        if (fuse) {
+            __syncwarp();    // Ks reads (dQ) done: Ks becomes dSs
+            #pragma unroll
+            for (int h = 0; h < 2; ++h)
+                #pragma unroll
+                for (int n = 0; n < 2; ++n)
+                    #pragma unroll
+                    for (int e = 0; e < 2; ++e)
+                        Ks[my_row[h] * LDH + n * 8 + 2 * t + e] =
+                            swa_mma_cvt(s[n][h * 2 + e], (mma_t*)nullptr);
+            __syncwarp();
+            // dV^T[d][key] = dO^T[d][q] P[q][key]; dK^T[d][key] = Q^T[d][q] dS[q][key].
+            // A = dO^T / Q^T: x4.trans of the [q][d] tiles; B = P / dS: x2.trans of
+            // the [q][key] tiles (k = q rows), as V in the forward.
+            const int mat = lane >> 3, r8 = lane & 7;
+            const int a_q = r8 + ((mat >> 1) & 1) * 8, a_d = (mat & 1) * 8;
+            const int b_q = (lane & 7) + ((lane >> 3) & 1) * 8;
+            const int slot = global_warp % reg_slots;
+            float* dk_base = reg_dk_slots + ((size_t)bh * reg_slots + slot) * num_registers * HD;
+            float* dv_base = reg_dv_slots + ((size_t)bh * reg_slots + slot) * num_registers * HD;
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                if (nt * 8 >= n_keys) break;
+                uint32_t bp[2], bds[2];
+                swa_ldmatrix_x2_trans(bp,  Vs + b_q * LDH + nt * 8);
+                swa_ldmatrix_x2_trans(bds, Ks + b_q * LDH + nt * 8);
+                #pragma unroll
+                for (int mt = 0; mt < KT; ++mt) {
+                    uint32_t a_do[4], a_q4[4];
+                    swa_ldmatrix_x4_trans(a_do, dOs + a_q * LDH + mt * 16 + a_d);
+                    swa_ldmatrix_x4_trans(a_q4, Qs  + a_q * LDH + mt * 16 + a_d);
+                    float cv[4] = {0.f, 0.f, 0.f, 0.f}, ck[4] = {0.f, 0.f, 0.f, 0.f};
+                    swa_mma_m16n8k16(cv, a_do, bp,  cv, (scalar_t*)nullptr);
+                    swa_mma_m16n8k16(ck, a_q4, bds, ck, (scalar_t*)nullptr);
+                    // C rows = d (g, g+8), cols = key (2t, 2t+1).
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int d   = mt * 16 + g + (i >> 1) * 8;
+                        const int key = nt * 8 + 2 * t + (i & 1);
+                        if (key < n_keys) {
+                            atomicAdd(dv_base + (size_t)key * HD + d, cv[i]);
+                            atomicAdd(dk_base + (size_t)key * HD + d, ck[i]);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    auto chunk = [&](int n_keys, bool masked, bool fuse = false) {
+        __syncwarp();
+        swa_mma_stage<scalar_t, mma_t>(k_ptr, Ks, v_ptr, Vs,
+                                       krows, row_base, row_stride, HD, LDH, lane);
+        __syncwarp();
+        body(n_keys, masked, fuse);
     };
 
     for (int b0 = 0; b0 < num_registers; b0 += SWA_MMA_TILE) {
@@ -2089,11 +1580,12 @@ __global__ void backward_dq_kernel_mma_reg_tp(
             kclast[lane] = -1;
             kcprev[lane] = -1;
         }
-        chunk(n, /*masked=*/false);
+        // The host only fuses when num_registers <= 16 (one register chunk, b0 = 0).
+        chunk(n, /*masked=*/false, /*fuse=*/b0 == 0 && reg_dk_slots != nullptr);
     }
     if (num_spatial_dims > 0) {
         int ranges[RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8))))], range_starts[RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8))))];
-        int strides[RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8))))], offsets[RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8))))];
+        int strides[RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8))))];
         compute_neighbor_ranges<STATIC_DIMS>(query_coords, spatial_dims, num_spatial_dims,
                                 window_size, ranges, range_starts);
         {
@@ -2110,27 +1602,127 @@ __global__ void backward_dq_kernel_mma_reg_tp(
         const int walk_dims = RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : num_spatial_dims))));
         for (int d = 0; d < walk_dims; ++d) total *= ranges[d];
         compute_strides<STATIC_DIMS>(spatial_dims, num_spatial_dims, strides);
-        int seq_key_idx = walk_begin<STATIC_DIMS>(range_starts, strides, num_spatial_dims, offsets);
-        int off_last = 0; const int range_last = ranges[last_ax];
-        int filled = 0;
-        for (int tt = 0; tt < total; ++tt) {
-            if (lane == 0) {
-                krows[filled]  = num_registers + seq_key_idx;
-                kclast[filled] = range_starts[last_ax] + off_last;
-                kcprev[filled] = (num_spatial_dims >= 2)
-                               ? range_starts[last_ax - 1] + offsets[last_ax - 1] : 0;
-            }
-            ++filled;
-            if (filled == SWA_MMA_TILE) { chunk(filled, true); filled = 0; }
-            SWA_WALK_NEXT_RANK(STATIC_DIMS, seq_key_idx, off_last, range_last,
-                          ranges, strides, offsets, num_spatial_dims);
-        }
-        if (filled > 0) {
-            if (lane == 0)
-                for (int j = filled; j < SWA_MMA_TILE; ++j) {
-                    krows[j] = -1; kclast[j] = -1; kcprev[j] = -1;
+        // PARALLEL key listing (same order as the serial walk, last axis fastest):
+        // lane j decodes key c0 + j directly from its index instead of lane 0
+        // writing every entry while the whole warp walks the box key by key.
+        // See forward_kernel_mma_reg for the same change.
+        constexpr int SD = STATIC_DIMS;
+        const int range_last = ranges[last_ax];
+        auto list_k = [&](int c0, int n) {
+            if (lane < SWA_MMA_TILE) {
+                if (lane < n) {
+                    int r_ = c0 + lane;
+                    const int ol = r_ % range_last; r_ /= range_last;
+                    int lin = range_starts[last_ax] + ol;   // strides[last_ax] == 1
+                    int kp = 0;
+                    #pragma unroll
+                    for (int d = (SD ? SD : 8) - 2; d >= 0; --d) {
+                        if (d > walk_dims - 2) continue;     // only for SD == 0
+                        const int o = r_ % ranges[d]; r_ /= ranges[d];
+                        lin += (range_starts[d] + o) * strides[d];
+                        if (d == last_ax - 1) kp = range_starts[d] + o;
+                    }
+                    krows[lane]  = num_registers + lin;
+                    kclast[lane] = range_starts[last_ax] + ol;
+                    kcprev[lane] = kp;
+                } else {
+                    krows[lane] = -1; kclast[lane] = -1; kcprev[lane] = -1;
                 }
-            chunk(filled, true);
+            }
+        };
+        // A cp.async double-buffered version of this loop (as in the dKV kernel)
+        // measured within noise on sm_90 (dQ has no per-chunk stats to hide), so
+        // the chunks stay synchronous at HD 128 and prefetch into registers below.
+        const int nchunks = (total + SWA_MMA_TILE - 1) / SWA_MMA_TILE;
+        if constexpr (HD <= 64) {
+        // REGISTER PREFETCH (dQ_tp bwd -2..-8% at 2D-4D): chunk c+1 is listed
+        // into registers (lane j = key j) and its K/V loaded from global into
+        // registers while chunk c computes; at the top of the next iteration they are
+        // written to Ks/Vs and the index arrays. No extra shared memory, HD/8 extra
+        // uint4 registers per lane. HD 128 takes the synchronous loop below.
+        // DIVISION-FREE LISTING (static ranks, as in the forward): lane j keeps the
+        // mixed-radix digits of entry c0 + j and advances them by the 16-entry
+        // chunk's digits with one carry per axis, instead of a div/mod chain per chunk.
+        constexpr int SDX = SD ? SD : 1;
+        int inc_dig[SDX], inc_step[SDX];
+        int inc_next = -1;
+        auto inc_list = [&](int c0) {
+            if (c0 != inc_next) {
+                int g = c0 + lane, h = SWA_MMA_TILE;
+                #pragma unroll
+                for (int d = SDX - 1; d >= 0; --d) {
+                    inc_dig[d] = g % ranges[d]; g /= ranges[d];
+                    inc_step[d] = h % ranges[d]; h /= ranges[d];
+                }
+            } else {
+                int carry = 0;
+                #pragma unroll
+                for (int d = SDX - 1; d >= 0; --d) {
+                    const int v = inc_dig[d] + inc_step[d] + carry;
+                    carry = (v >= ranges[d]) ? 1 : 0;
+                    inc_dig[d] = carry ? v - ranges[d] : v;
+                }
+            }
+            inc_next = c0 + SWA_MMA_TILE;
+        };
+        auto inc_lin = [&]() {
+            int lin = 0;
+            #pragma unroll
+            for (int d = 0; d < SDX; ++d) lin += (range_starts[d] + inc_dig[d]) * strides[d];
+            return lin;
+        };
+        auto list_reg = [&](int c0, int n, int& kr, int& kl, int& kp) {
+            kr = -1; kl = -1; kp = -1;
+          if constexpr (SD != 0) {
+            inc_list(c0);
+            if (lane < n) {
+                kr = num_registers + inc_lin();
+                kl = range_starts[SDX - 1] + inc_dig[SDX - 1];
+                if constexpr (SDX >= 2) kp = range_starts[SDX - 2] + inc_dig[SDX - 2];
+            }
+          } else {
+            if (lane < n) {
+                int r_ = c0 + lane;
+                const int ol = r_ % range_last; r_ /= range_last;
+                int lin = range_starts[last_ax] + ol;   // strides[last_ax] == 1
+                #pragma unroll
+                for (int d = (SD ? SD : 8) - 2; d >= 0; --d) {
+                    if (d > walk_dims - 2) continue;     // only for SD == 0
+                    const int o = r_ % ranges[d]; r_ /= ranges[d];
+                    lin += (range_starts[d] + o) * strides[d];
+                    if (d == last_ax - 1) kp = range_starts[d] + o;
+                }
+                kr = num_registers + lin;
+                kl = range_starts[last_ax] + ol;
+            }
+          }
+        };
+        if (nchunks > 0) {
+            uint4 kreg[HD / 16], vreg[HD / 16];
+            int kr, kl, kp;
+            list_reg(0, min(SWA_MMA_TILE, total), kr, kl, kp);
+            swa_mma_kv_load_regs<scalar_t, HD>(k_ptr, v_ptr, kreg, vreg, kr,
+                                               row_base, row_stride, lane);
+            for (int c = 0; c < nchunks; ++c) {
+                __syncwarp();    // every lane done with chunk c-1's Ks/Vs and entries
+                if (lane < SWA_MMA_TILE) { krows[lane] = kr; kclast[lane] = kl; kcprev[lane] = kp; }
+                swa_mma_kv_store_regs<mma_t, HD>(Ks, Vs, kreg, vreg, lane);
+                __syncwarp();    // chunk c staged
+                if (c + 1 < nchunks) {
+                    list_reg((c + 1) * SWA_MMA_TILE,
+                             min(SWA_MMA_TILE, total - (c + 1) * SWA_MMA_TILE), kr, kl, kp);
+                    swa_mma_kv_load_regs<scalar_t, HD>(k_ptr, v_ptr, kreg, vreg, kr,
+                                                       row_base, row_stride, lane);
+                }
+                body(min(SWA_MMA_TILE, total - c * SWA_MMA_TILE), true);
+            }
+        }
+        } else {
+        for (int c = 0; c < nchunks; ++c) {
+            __syncwarp();    // every lane done reading the previous chunk's entries
+            list_k(c * SWA_MMA_TILE, min(SWA_MMA_TILE, total - c * SWA_MMA_TILE));
+            chunk(min(SWA_MMA_TILE, total - c * SWA_MMA_TILE), true);  // starts with __syncwarp()
+        }
         }
     }
 
@@ -2150,309 +1742,6 @@ __global__ void backward_dq_kernel_mma_reg_tp(
   }
 }
 
-// ===========================================================================
-// VOLUMETRIC dQ (rank 3/4 only): the third-axis dilation of
-// forward_kernel_mma_reg_dl applied to dQ's TPxTL tile.
-//
-// Simpler than the forward: this kernel is per warp, and dQ has no online
-// rescaling (L/D come from the forward), so each chunk adds to acc_dq directly.
-// Qs/dOs/qrows get DL copies (one per depth slice); Ks/Vs/krows/kclast/kcprev/
-// kcdepth stay ONE shared stage per chunk.
-// ===========================================================================
-template <typename scalar_t, int HD, int TP, int DL, bool PREV_MASK = (TP > 1),
-          bool RANK3 = false, bool RANK4 = false>
-__global__ void backward_dq_kernel_mma_reg_tp_dl(
-    const scalar_t* __restrict__ go_ptr,
-    const scalar_t* __restrict__ q_ptr, const scalar_t* __restrict__ k_ptr,
-    const scalar_t* __restrict__ v_ptr,
-    const typename swa_acc<scalar_t>::type* __restrict__ l_ptr,
-    const typename swa_acc<scalar_t>::type* __restrict__ d_ptr,
-    scalar_t* __restrict__ grad_q_ptr,
-    int batch_size, int heads, int seq_len, int head_dim,
-    int head_stride, int row_stride,
-    int num_registers, int window_size,
-    const int* __restrict__ spatial_dims, int num_spatial_dims,
-    int tiles_per_row, int prev_blocks, int depth_blocks, int num_tiles_total) {
-  static_assert(RANK3 || RANK4, "backward_dq_kernel_mma_reg_tp_dl needs RANK3 or RANK4");
-  static_assert(DL >= 2, "DL == 1 degenerates to backward_dq_kernel_mma_reg_tp; use that instead");
-  if constexpr (swa_mma_reg_ok<scalar_t>::value) {
-    using mma_t = typename swa_mma_type<scalar_t>::type;
-
-    constexpr int KT  = HD / 16;
-    constexpr int OT  = HD / 8;
-    constexpr int LDH = HD + SWA_MMA_VEC;
-    constexpr int TL = SWA_MMA_TILE / TP;
-    static_assert(TP >= 1 && SWA_MMA_TILE % TP == 0, "TP must divide 16");
-
-    const int warp_in_block = threadIdx.x / 32;
-    const int lane = threadIdx.x % 32;
-    const int warps_per_block = blockDim.x / 32;
-    const int global_warp = blockIdx.x * warps_per_block + warp_in_block;
-    const int bh = global_warp / num_tiles_total;
-    const int tile_id = global_warp % num_tiles_total;
-    if (bh >= batch_size * heads) return;
-
-    extern __shared__ char swa_bdq_reg_dl_smem[];
-    char* base = swa_bdq_reg_dl_smem + (size_t)warp_in_block * swa_mma_bdq_reg_smem_dl(HD, DL);
-    // Qs/dOs/qrows: DL copies, one 16-query tile per depth-slice.
-    mma_t* Qs[DL];  mma_t* dOs[DL];  int* qrows[DL];
-    #pragma unroll
-    for (int d = 0; d < DL; ++d) {
-        Qs[d]  = reinterpret_cast<mma_t*>(base) + (size_t)d * SWA_MMA_TILE * LDH;
-        dOs[d] = reinterpret_cast<mma_t*>(base) + (size_t)(DL + d) * SWA_MMA_TILE * LDH;
-    }
-    mma_t* Ks  = reinterpret_cast<mma_t*>(base) + (size_t)(2 * DL) * SWA_MMA_TILE * LDH;
-    mma_t* Vs  = Ks + SWA_MMA_TILE * LDH;
-    int* qrows_all = reinterpret_cast<int*>(Vs + SWA_MMA_TILE * LDH);
-    #pragma unroll
-    for (int d = 0; d < DL; ++d) qrows[d] = qrows_all + (size_t)d * SWA_MMA_TILE;
-    int* krows   = qrows_all + (size_t)DL * SWA_MMA_TILE;
-    int* kclast  = krows + SWA_MMA_TILE;
-    int* kcprev  = kclast + SWA_MMA_TILE;
-    int* kcdepth = kcprev + SWA_MMA_TILE;
-
-    constexpr int STATIC_DIMS = RANK3 ? 3 : 4;
-    const int last_ax  = RANK3 ? 2 : 3;
-    const int depth_ax = last_ax - 2;
-    const int G_last  = spatial_dims[last_ax];
-    const int G_prev  = spatial_dims[last_ax - 1];
-    const int G_depth = spatial_dims[depth_ax];
-
-    const int tile_in_row = tile_id % tiles_per_row;
-    int row = tile_id / tiles_per_row;
-    const int prev_blk  = row % prev_blocks; row /= prev_blocks;
-    const int depth_blk = row % depth_blocks; row /= depth_blocks;
-    const int outer_idx = row;   // RANK4 only: axis 0
-
-    const int q_last0 = tile_in_row * TL;
-    const int qprev0  = prev_blk * TP;
-    const int depth0  = depth_blk * DL;
-    const size_t bh_base = (size_t)bh * seq_len;
-    const size_t row_base = swa_row_base(bh, heads, seq_len, head_dim, head_stride);
-    const float scale      = 1.0f / sqrtf((float)HD);
-    const float scale_log2 = scale * 1.4426950408889634f;
-    const float LOG2E      = 1.4426950408889634f;
-
-    int query_coords[STATIC_DIMS];
-    { int r_ = outer_idx;
-      for (int d = depth_ax - 1; d >= 0; --d) { query_coords[d] = r_ % spatial_dims[d]; r_ /= spatial_dims[d]; }
-      query_coords[depth_ax]    = depth0;
-      query_coords[last_ax - 1] = qprev0;
-      query_coords[last_ax]     = q_last0; }
-
-    int q_row_base0 = 0;
-    { int acc = 0;
-      for (int d = 0; d <= last_ax; ++d) {
-        const int c = (d == last_ax) ? 0
-                    : ((d == last_ax - 1) ? qprev0
-                    : ((d == depth_ax) ? depth0 : query_coords[d]));
-        acc = acc * spatial_dims[d] + c;
-      }
-      q_row_base0 = acc; }
-    const int depth_stride = G_prev * G_last;
-
-    #pragma unroll
-    for (int d = 0; d < DL; ++d) {
-        const bool d_valid = (depth0 + d) < G_depth;
-        if (lane < SWA_MMA_TILE) {
-            const int pofs = lane / TL, lofs = lane % TL;
-            const int ql = q_last0 + lofs;
-            const int qp = qprev0 + pofs;
-            qrows[d][lane] = (d_valid && ql < G_last && qp < G_prev)
-                        ? (num_registers + q_row_base0 + d * depth_stride + pofs * G_last + ql) : -1;
-        }
-    }
-    __syncwarp();
-    #pragma unroll
-    for (int d = 0; d < DL; ++d) {
-        swa_mma_stage<scalar_t, mma_t>(q_ptr, Qs[d], go_ptr, dOs[d],
-                                       qrows[d], row_base, row_stride, HD, LDH, lane);
-    }
-    __syncwarp();
-
-    uint32_t q_frag[DL][KT][4], do_frag[DL][KT][4];
-    #pragma unroll
-    for (int d = 0; d < DL; ++d)
-        #pragma unroll
-        for (int kk = 0; kk < KT; ++kk) {
-            const int off = (lane & 15) * LDH + ((lane >> 4) & 1) * 8 + kk * 16;
-            swa_ldmatrix_x4(q_frag[d][kk],  Qs[d]  + off);
-            swa_ldmatrix_x4(do_frag[d][kk], dOs[d] + off);
-        }
-
-    const int g = lane >> 2, t = lane & 3;
-    const int my_row[2] = {g, g + 8};
-
-    float m2[DL][2], inv_l[DL][2], dsum[DL][2];
-    #pragma unroll
-    for (int d = 0; d < DL; ++d)
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int qi = qrows[d][my_row[h]];
-            if (qi >= 0) {
-                float l_m, l_l;
-                swa_l_load2(l_ptr, (size_t)(bh_base + (size_t)qi) * 2, l_m, l_l);
-                const float m = (float)l_m;
-                const float l = (float)l_l;
-                m2[d][h]    = isfinite(m) ? m * LOG2E : -INFINITY;
-                inv_l[d][h] = (l != 0.0f) ? 1.0f / l : 0.0f;
-                dsum[d][h]  = (float)d_ptr[bh_base + (size_t)qi];
-            } else { m2[d][h] = -INFINITY; inv_l[d][h] = 0.0f; dsum[d][h] = 0.0f; }
-        }
-
-    float acc_dq[DL][OT][4];
-    #pragma unroll
-    for (int d = 0; d < DL; ++d)
-        #pragma unroll
-        for (int o = 0; o < OT; ++o)
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) acc_dq[d][o][i] = 0.0f;
-
-    auto chunk = [&](int n_keys, bool masked) {
-        __syncwarp();
-        swa_mma_stage<scalar_t, mma_t>(k_ptr, Ks, v_ptr, Vs,
-                                       krows, row_base, row_stride, HD, LDH, lane);
-        __syncwarp();
-
-        #pragma unroll
-        for (int d = 0; d < DL; ++d) {
-        float s[2][4], dp[2][4];
-        #pragma unroll
-        for (int n = 0; n < 2; ++n) {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) { s[n][i] = 0.0f; dp[n][i] = 0.0f; }
-            #pragma unroll
-            for (int kk = 0; kk < KT; ++kk) {
-                const int off = (n * 8 + (lane & 7)) * LDH + kk * 16 + ((lane >> 3) & 1) * 8;
-                uint32_t bk[2], bv[2];
-                swa_ldmatrix_x2(bk, Ks + off);
-                swa_ldmatrix_x2(bv, Vs + off);
-                swa_mma_m16n8k16(s[n],  q_frag[d][kk],  bk, s[n],  (scalar_t*)nullptr);
-                swa_mma_m16n8k16(dp[n], do_frag[d][kk], bv, dp[n], (scalar_t*)nullptr);
-            }
-        }
-
-        const bool d_valid = (depth0 + d) < G_depth;
-        const int q_depth = depth0 + d;
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int rr = my_row[h];
-            const int q_last = q_last0 + (rr % TL);
-            const int q_prev_row = qprev0 + (rr / TL);
-            const bool q_valid = d_valid && (q_last < G_last) && (q_prev_row < G_prev)
-                              && isfinite(m2[d][h]);
-            #pragma unroll
-            for (int n = 0; n < 2; ++n)
-                #pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const int i = h * 2 + e;
-                    const int col = n * 8 + 2 * t + e;
-                    // THREE comparisons now: last axis, second-to-last, depth.
-                    const int kl = kclast[col];
-                    const int dl = q_last - kl;
-                    bool in_win = (kl >= 0) && (dl < 0 ? -dl : dl) <= window_size;
-                    if constexpr (PREV_MASK) {
-                        const int kp = kcprev[col];
-                        const int dprev = q_prev_row - kp;
-                        in_win = in_win && (dprev < 0 ? -dprev : dprev) <= window_size;
-                    }
-                    const int kd = kcdepth[col];
-                    const int ddep = q_depth - kd;
-                    in_win = in_win && (ddep < 0 ? -ddep : ddep) <= window_size;
-                    const bool keep = q_valid && col < n_keys && (!masked || in_win);
-                    if (!keep) { s[n][i] = 0.0f; continue; }
-                    const float p = exp2f(s[n][i] * scale_log2 - m2[d][h]) * inv_l[d][h];
-                    s[n][i] = p * (dp[n][i] - dsum[d][h]) * scale;
-                }
-        }
-
-        uint32_t ds_frag[4];
-        swa_acc_to_a_frag<scalar_t>(ds_frag, s[0], s[1]);
-
-        #pragma unroll
-        for (int o = 0; o < OT; ++o) {
-            uint32_t bk[2];
-            swa_ldmatrix_x2_trans(bk, Ks + ((lane & 7) + ((lane >> 3) & 1) * 8) * LDH + o * 8);
-            swa_mma_m16n8k16(acc_dq[d][o], ds_frag, bk, acc_dq[d][o], (scalar_t*)nullptr);
-        }
-        }   // for d
-    };
-
-    for (int b0 = 0; b0 < num_registers; b0 += SWA_MMA_TILE) {
-        const int n = min(SWA_MMA_TILE, num_registers - b0);
-        if (lane < SWA_MMA_TILE) {
-            krows[lane]   = (lane < n) ? (b0 + lane) : -1;
-            kclast[lane]  = -1;
-            kcprev[lane]  = -1;
-            kcdepth[lane] = -1;
-        }
-        chunk(n, /*masked=*/false);
-    }
-    {
-        int ranges[STATIC_DIMS], range_starts[STATIC_DIMS];
-        int strides[STATIC_DIMS], offsets[STATIC_DIMS];
-        compute_neighbor_ranges<STATIC_DIMS>(query_coords, spatial_dims, num_spatial_dims,
-                                window_size, ranges, range_starts);
-        {
-            const int lo = max(0, q_last0 - window_size);
-            const int hi = min(G_last, q_last0 + TL - 1 + window_size + 1);
-            range_starts[last_ax] = lo; ranges[last_ax] = hi - lo;
-        }
-        {
-            const int lo = max(0, qprev0 - window_size);
-            const int hi = min(G_prev, qprev0 + TP - 1 + window_size + 1);
-            range_starts[last_ax - 1] = lo; ranges[last_ax - 1] = hi - lo;
-        }
-        {
-            const int lo = max(0, depth0 - window_size);
-            const int hi = min(G_depth, depth0 + DL - 1 + window_size + 1);
-            range_starts[depth_ax] = lo; ranges[depth_ax] = hi - lo;
-        }
-        int total = 1;
-        for (int d = 0; d < STATIC_DIMS; ++d) total *= ranges[d];
-        compute_strides<STATIC_DIMS>(spatial_dims, num_spatial_dims, strides);
-        int seq_key_idx = walk_begin<STATIC_DIMS>(range_starts, strides, num_spatial_dims, offsets);
-        int off_last = 0; const int range_last = ranges[last_ax];
-        int filled = 0;
-        for (int tt = 0; tt < total; ++tt) {
-            if (lane == 0) {
-                krows[filled]   = num_registers + seq_key_idx;
-                kclast[filled]  = range_starts[last_ax] + off_last;
-                kcprev[filled]  = range_starts[last_ax - 1] + offsets[last_ax - 1];
-                kcdepth[filled] = range_starts[depth_ax] + offsets[depth_ax];
-            }
-            ++filled;
-            if (filled == SWA_MMA_TILE) { chunk(filled, true); filled = 0; }
-            SWA_WALK_NEXT_RANK(STATIC_DIMS, seq_key_idx, off_last, range_last,
-                          ranges, strides, offsets, num_spatial_dims);
-        }
-        if (filled > 0) {
-            if (lane == 0)
-                for (int j = filled; j < SWA_MMA_TILE; ++j) {
-                    krows[j] = -1; kclast[j] = -1; kcprev[j] = -1; kcdepth[j] = -1;
-                }
-            chunk(filled, true);
-        }
-    }
-
-    #pragma unroll
-    for (int d = 0; d < DL; ++d)
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int qi = qrows[d][my_row[h]];
-            if (qi < 0) continue;
-            scalar_t* gq = grad_q_ptr + SWA_ROW(row_base, row_stride, qi);
-            #pragma unroll
-            for (int o = 0; o < OT; ++o) {
-                union { scalar_t h2[2]; uint32_t u; } pk;
-                pk.h2[0] = (scalar_t)acc_dq[d][o][h * 2 + 0];
-                pk.h2[1] = (scalar_t)acc_dq[d][o][h * 2 + 1];
-                *reinterpret_cast<uint32_t*>(gq + o * 8 + 2 * t) = pk.u;
-            }
-        }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // dK/dV, register-resident. KEY-parallel: rows are keys, columns are queries.
 //
@@ -2464,17 +1753,12 @@ static inline bool swa_mma_reg_dkv_head_dim_ok(int head_dim) {
     return head_dim == 16 || head_dim == 32 || head_dim == 64;
 }
 
-// PREV_MASK: does the second-to-last-axis window test have to run per element?
-// Only when the KEY tile spans more than one row of that axis. At TP == 1 the
-// query box is exactly [kprev0 - r, kprev0 + r], so the test is vacuous and
-// `if constexpr` removes it. At TP > 1 it is load-bearing.
-// STORE2: write grad_k/grad_v pairs with swa_grad_dst::store2 (default) or two
-// scalar stores.
-// RANK1 comes LAST (unlike the other kernels) because existing call sites pass
-// the earlier booleans positionally; inserting it earlier would shift them.
-template <typename scalar_t, int HD, int TP, bool PREV_MASK = (TP > 1),
-          bool INDEX32 = false, bool RANK2 = false, bool RANK3 = false, bool RANK4 = false,
-          bool STORE2 = true, bool RANK1 = false, bool RANK5 = false, bool RANK6 = false>
+// INDEX32: signed 32-bit staging offsets; the host only selects it when every
+// element offset of the tensor fits (HD 64 only).
+// RANK1..RANK6: compile-time walk for a known rank (at most one is true).
+template <typename scalar_t, int HD, int TP, bool INDEX32 = false,
+          bool RANK1 = false, bool RANK2 = false, bool RANK3 = false,
+          bool RANK4 = false, bool RANK5 = false, bool RANK6 = false>
 __global__ void backward_dkv_kernel_mma_reg(
     const scalar_t* __restrict__ go_ptr,
     const scalar_t* __restrict__ q_ptr, const scalar_t* __restrict__ k_ptr,
@@ -2488,7 +1772,8 @@ __global__ void backward_dkv_kernel_mma_reg(
     int head_stride, int row_stride,
     int num_registers, int window_size,
     const int* __restrict__ spatial_dims, int num_spatial_dims,
-    int tiles_per_row, int num_tiles_total, int prev_blocks) {
+    int tiles_per_row, int num_tiles_total, int prev_blocks,
+    float* __restrict__ reg_dq_slots = nullptr, int reg_slots = 0) {
   if constexpr (swa_mma_reg_ok<scalar_t>::value) {
     using mma_t = typename swa_mma_type<scalar_t>::type;
     using acc_t = typename swa_acc<scalar_t>::type;
@@ -2497,33 +1782,52 @@ __global__ void backward_dkv_kernel_mma_reg(
     constexpr int OT  = HD / 8;
     constexpr int LDH = HD + SWA_MMA_VEC;
     // KEY tile is TP x TL. Mirrors the forward's query tile; see MULTI-AXIS
-    // QUERY TILES. TP=1 reproduces the original 1x16 key strip exactly.
+    // QUERY TILES. TP=1 is the 1x16 key strip (rank 1).
     constexpr int TL = SWA_MMA_TILE / TP;
     static_assert(TP >= 1 && SWA_MMA_TILE % TP == 0, "TP must divide 16");
+    // PREV_MASK: does the second-to-last-axis window test have to run per element?
+    // Only when the KEY tile spans more than one row of that axis. At TP == 1 the
+    // query box is exactly [kprev0 - r, kprev0 + r], so the test is vacuous and
+    // `if constexpr` removes it. At TP > 1 it is load-bearing.
+    constexpr bool PREV_MASK = TP > 1;
 
     const int warp_in_block = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     const int warps_per_block = blockDim.x / 32;
     const int global_warp = blockIdx.x * warps_per_block + warp_in_block;
+    // Pipelined only on the specialized ranks and on SWA_DKV_PIPE_MIN_ARCH+.
+    constexpr bool DKV_PIPE = (RANK1 || RANK2 || RANK3 || RANK4 || RANK5 || RANK6) && SWA_DKV_PIPE_ARCH;
     const int bh = global_warp / num_tiles_total;
     const int tile_id = global_warp % num_tiles_total;
     if (bh >= batch_size * heads) return;
 
     extern __shared__ char swa_bdkv_reg_smem[];
-    char* base = swa_bdkv_reg_smem + (size_t)warp_in_block * swa_mma_bdkv_reg_smem(HD);
+    char* base = swa_bdkv_reg_smem + (size_t)warp_in_block * swa_mma_bdkv_reg_smem(HD, DKV_PIPE);
     mma_t* Ks  = reinterpret_cast<mma_t*>(base);
     mma_t* Vs  = Ks + SWA_MMA_TILE * LDH;
     mma_t* Qs  = Vs + SWA_MMA_TILE * LDH;
     mma_t* dOs = Qs + SWA_MMA_TILE * LDH;
     // Per-COLUMN softmax state (columns are queries, changing every chunk), held
-    // in small shared arrays.
+    // in small shared arrays: qm is the log2-domain LSE (so p needs no 1/l), qd is D.
     float* qm = reinterpret_cast<float*>(dOs + SWA_MMA_TILE * LDH);
-    float* qil = qm + SWA_MMA_TILE;
-    float* qd  = qil + SWA_MMA_TILE;
+    float* qd = qm + SWA_MMA_TILE;
     int* krows  = reinterpret_cast<int*>(qd + SWA_MMA_TILE);
     int* qrows  = krows + SWA_MMA_TILE;
     int* qcoord = qrows + SWA_MMA_TILE;   // query coord on the last axis
     int* qcprev = qcoord + SWA_MMA_TILE;  // query coord on the second-to-last
+    // Second query buffer (double-buffered spatial phase), after the base part.
+    mma_t* Qs1  = reinterpret_cast<mma_t*>(qcprev + SWA_MMA_TILE);
+    mma_t* dOs1 = Qs1 + SWA_MMA_TILE * LDH;
+    int* qrows1  = reinterpret_cast<int*>(dOs1 + SWA_MMA_TILE * LDH);
+    int* qcoord1 = qrows1 + SWA_MMA_TILE;
+    int* qcprev1 = qcoord1 + SWA_MMA_TILE;
+    mma_t* Qs0 = Qs; mma_t* dOs0 = dOs;
+    int* qrows0 = qrows; int* qcoord0 = qcoord; int* qcprev0 = qcprev;
+    auto set_qbuf = [&](int b) {
+        Qs = b ? Qs1 : Qs0;  dOs = b ? dOs1 : dOs0;
+        qrows = b ? qrows1 : qrows0;  qcoord = b ? qcoord1 : qcoord0;
+        qcprev = b ? qcprev1 : qcprev0;
+    };
 
     // A known rank gives the neighbour helpers constant loop bounds and array
     // sizes, so ptxas can keep the walk in registers.
@@ -2593,8 +1897,15 @@ __global__ void backward_dkv_kernel_mma_reg(
         #pragma unroll
         for (int i = 0; i < 4; ++i) { acc_dk[o][i] = 0.0f; acc_dv[o][i] = 0.0f; }
 
-    auto chunk = [&](int n_q, bool masked) {
+    // REGISTER-QUERY dQ FUSION (reg_dq_slots != nullptr): in the
+    // register-query chunk (phase 1) dS (this tile's <=16 keys x the register
+    // queries) gives the tile's contribution to the register queries' dQ = dS^T K.
+    // dS goes to the Vs smem tile (V lives in v_frag registers after the initial
+    // load), one transposed MMA per head_dim tile, atomics into one of reg_slots
+    // fp32 partial buffers; merge_register_dq_kernel sums them.
+    auto chunk = [&](int n_q, bool masked, bool staged = false, bool fuse = false) {
         __syncwarp();
+        if (!staged) {
         swa_mma_stage<scalar_t, mma_t, INDEX32>(q_ptr, Qs, go_ptr, dOs,
                                        qrows, row_base, row_stride, HD, LDH, lane);
         if (lane < SWA_MMA_TILE) {
@@ -2604,11 +1915,12 @@ __global__ void backward_dkv_kernel_mma_reg(
                 swa_l_load2(l_ptr, (size_t)(bh_base + (size_t)qi) * 2, l_m, l_l);
                 const float m = (float)l_m;
                 const float l = (float)l_l;
-                qm[lane]  = isfinite(m) ? m * LOG2E : -INFINITY;
-                qil[lane] = (l != 0.0f) ? 1.0f / l : 0.0f;
-                qd[lane]  = (float)d_ptr[bh_base + (size_t)qi];
-            } else { qm[lane] = -INFINITY; qil[lane] = 0.0f; qd[lane] = 0.0f; }
+                // log2-domain LSE: p = exp2(s * scale_log2 - lse2), one FFMA + MUFU.
+                qm[lane] = (isfinite(m) && l != 0.0f) ? fmaf(m, LOG2E, __log2f(l)) : -INFINITY;
+                qd[lane] = (float)d_ptr[bh_base + (size_t)qi];
+            } else { qm[lane] = -INFINITY; qd[lane] = 0.0f; }
         }
+        }   // !staged
         __syncwarp();
 
         // S = K @ Q^T and dP = V @ dO^T; both B operands are already col-major.
@@ -2628,38 +1940,91 @@ __global__ void backward_dkv_kernel_mma_reg(
             }
         }
 
-        // P and dS, in registers. The state is per COLUMN (query), not per row.
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            // Row r of the key tile is patch cell (r / TL, r % TL).
-            const int rr = my_row[h];
-            const int kl = k_last0 + (rr % TL);
-            const int kp = kprev0 + (rr / TL);
-            const bool k_valid = (kl < G_last) && (kp < G_prev);
+        // Specialized ranks read the per-column stats once into registers; the
+        // generic walk (ranks 7/8) keeps the shared-memory reads, because the extra
+        // registers cost it +3.5% bwd.
+        if constexpr (STATIC_DIMS != 0) {
+            // P and dS, in registers. The state is per COLUMN (query), not per row.
+            // Each lane touches the same 4 columns (n*8 + 2t + e) for both h, so their
+            // stats and coords are read from shared memory once, here.
+            float c_m[2][2], c_d[2][2];
+            int c_ql[2][2], c_qp[2][2];
+            bool c_ok[2][2];
             #pragma unroll
             for (int n = 0; n < 2; ++n)
                 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
-                    const int i = h * 2 + e;
                     const int col = n * 8 + 2 * t + e;
-                    // The query box is dilated on the last axis always, and on
-                    // the second-to-last only when PREV_MASK. (`dprev`, not `dp`:
-                    // dp is the dP accumulator here.)
-                    const int ql = qcoord[col];
-                    const int dl = ql - kl;
-                    bool in_win = (ql >= 0) && (dl < 0 ? -dl : dl) <= window_size;
-                    if constexpr (PREV_MASK) {
-                        const int qp = qcprev[col];
-                        const int dprev = qp - kp;
-                        in_win = in_win && (dprev < 0 ? -dprev : dprev) <= window_size;
-                    }
-                    const bool keep = k_valid && col < n_q && isfinite(qm[col]) &&
-                        (!masked || in_win);
-                    if (!keep) { s[n][i] = 0.0f; dp[n][i] = 0.0f; continue; }
-                    const float p = exp2f(s[n][i] * scale_log2 - qm[col]) * qil[col];
-                    s[n][i]  = p;                                       // P
-                    dp[n][i] = p * (dp[n][i] - qd[col]) * scale;         // dS
+                    c_m[n][e] = qm[col]; c_d[n][e] = qd[col];
+                    c_ql[n][e] = qcoord[col];
+                    if constexpr (PREV_MASK) c_qp[n][e] = qcprev[col]; else c_qp[n][e] = 0;
+                    c_ok[n][e] = col < n_q && isfinite(c_m[n][e]);
                 }
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                // Row r of the key tile is patch cell (r / TL, r % TL).
+                const int rr = my_row[h];
+                const int kl = k_last0 + (rr % TL);
+                const int kp = kprev0 + (rr / TL);
+                const bool k_valid = (kl < G_last) && (kp < G_prev);
+                #pragma unroll
+                for (int n = 0; n < 2; ++n)
+                    #pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int i = h * 2 + e;
+                        // The query box is dilated on the last axis always, and on
+                        // the second-to-last only when PREV_MASK. (`dprev`, not `dp`:
+                        // dp is the dP accumulator here.)
+                        const int ql = c_ql[n][e];
+                        const int dl = ql - kl;
+                        bool in_win = (ql >= 0) && (dl < 0 ? -dl : dl) <= window_size;
+                        if constexpr (PREV_MASK) {
+                            const int dprev = c_qp[n][e] - kp;
+                            in_win = in_win && (dprev < 0 ? -dprev : dprev) <= window_size;
+                        }
+                        const bool keep = k_valid && c_ok[n][e] && (!masked || in_win);
+                        if (!keep) { s[n][i] = 0.0f; dp[n][i] = 0.0f; continue; }
+                        const float p = exp2f(fmaf(s[n][i], scale_log2, -c_m[n][e]));
+                        s[n][i]  = p;                                       // P
+                        dp[n][i] = p * (dp[n][i] - c_d[n][e]) * scale;       // dS
+                    }
+            }
+
+        } else {
+            // P and dS, in registers. The state is per COLUMN (query), not per row.
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                // Row r of the key tile is patch cell (r / TL, r % TL).
+                const int rr = my_row[h];
+                const int kl = k_last0 + (rr % TL);
+                const int kp = kprev0 + (rr / TL);
+                const bool k_valid = (kl < G_last) && (kp < G_prev);
+                #pragma unroll
+                for (int n = 0; n < 2; ++n)
+                    #pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int i = h * 2 + e;
+                        const int col = n * 8 + 2 * t + e;
+                        // The query box is dilated on the last axis always, and on
+                        // the second-to-last only when PREV_MASK. (`dprev`, not `dp`:
+                        // dp is the dP accumulator here.)
+                        const int ql = qcoord[col];
+                        const int dl = ql - kl;
+                        bool in_win = (ql >= 0) && (dl < 0 ? -dl : dl) <= window_size;
+                        if constexpr (PREV_MASK) {
+                            const int qp = qcprev[col];
+                            const int dprev = qp - kp;
+                            in_win = in_win && (dprev < 0 ? -dprev : dprev) <= window_size;
+                        }
+                        const bool keep = k_valid && col < n_q && isfinite(qm[col]) &&
+                            (!masked || in_win);
+                        if (!keep) { s[n][i] = 0.0f; dp[n][i] = 0.0f; continue; }
+                        const float p = exp2f(fmaf(s[n][i], scale_log2, -qm[col]));
+                        s[n][i]  = p;                                       // P
+                        dp[n][i] = p * (dp[n][i] - qd[col]) * scale;         // dS
+                    }
+            }
+
         }
 
         // dV += P @ dO and dK += dS @ Q. Both A operands come straight out of
@@ -2667,6 +2032,44 @@ __global__ void backward_dkv_kernel_mma_reg(
         uint32_t p_frag[4], ds_frag[4];
         swa_acc_to_a_frag<scalar_t>(p_frag,  s[0],  s[1]);
         swa_acc_to_a_frag<scalar_t>(ds_frag, dp[0], dp[1]);
+        if (fuse) {
+            // dS [key row][query col] -> Vs (free: V is in v_frag).
+            #pragma unroll
+            for (int h = 0; h < 2; ++h)
+                #pragma unroll
+                for (int n = 0; n < 2; ++n)
+                    #pragma unroll
+                    for (int e = 0; e < 2; ++e)
+                        Vs[my_row[h] * LDH + n * 8 + 2 * t + e] =
+                            swa_mma_cvt(dp[n][h * 2 + e], (mma_t*)nullptr);
+            __syncwarp();
+            // dQ^T[d][q] = K^T[d][key] dS[key][q]: A = x4.trans of Ks [key][d],
+            // B = x2.trans of the dS tile (k = key rows).
+            const int mat = lane >> 3, r8 = lane & 7;
+            const int a_k = r8 + ((mat >> 1) & 1) * 8, a_d = (mat & 1) * 8;
+            const int b_k = (lane & 7) + ((lane >> 3) & 1) * 8;
+            const int slot = global_warp % reg_slots;
+            float* dq_base = reg_dq_slots + ((size_t)bh * reg_slots + slot) * num_registers * HD;
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                if (nt * 8 >= n_q) break;
+                uint32_t bds[2];
+                swa_ldmatrix_x2_trans(bds, Vs + b_k * LDH + nt * 8);
+                #pragma unroll
+                for (int mt = 0; mt < KT; ++mt) {
+                    uint32_t a_k4[4];
+                    swa_ldmatrix_x4_trans(a_k4, Ks + a_k * LDH + mt * 16 + a_d);
+                    float cq[4] = {0.f, 0.f, 0.f, 0.f};
+                    swa_mma_m16n8k16(cq, a_k4, bds, cq, (scalar_t*)nullptr);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int d = mt * 16 + g + (i >> 1) * 8;
+                        const int q = nt * 8 + 2 * t + (i & 1);
+                        if (q < n_q) atomicAdd(dq_base + (size_t)q * HD + d, cq[i]);
+                    }
+                }
+            }
+        }
 
         #pragma unroll
         for (int o = 0; o < OT; ++o) {
@@ -2687,11 +2090,12 @@ __global__ void backward_dkv_kernel_mma_reg(
             qrows[lane]  = (lane < n) ? (b0 + lane) : -1;
             qcoord[lane] = -1;
         }
-        chunk(n, /*masked=*/false);
+        // The host only fuses when num_registers <= 16 (one chunk, b0 = 0).
+        chunk(n, /*masked=*/false, /*staged=*/false, /*fuse=*/b0 == 0 && reg_dq_slots != nullptr);
     }
     if (num_spatial_dims > 0) {
         int ranges[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))], range_starts[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))];
-        int strides[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))], offsets[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))];
+        int strides[RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : 8)))))];
         compute_neighbor_ranges<STATIC_DIMS>(key_coords, spatial_dims, num_spatial_dims,
                                 window_size, ranges, range_starts);
         {
@@ -2708,28 +2112,138 @@ __global__ void backward_dkv_kernel_mma_reg(
         const int walk_dims = RANK1 ? 1 : (RANK2 ? 2 : (RANK3 ? 3 : (RANK4 ? 4 : (RANK5 ? 5 : (RANK6 ? 6 : num_spatial_dims)))));
         for (int d = 0; d < walk_dims; ++d) total *= ranges[d];
         compute_strides<STATIC_DIMS>(spatial_dims, num_spatial_dims, strides);
-        int seq_q_idx = walk_begin<STATIC_DIMS>(range_starts, strides, num_spatial_dims, offsets);
-        int off_last = 0; const int range_last = ranges[last_ax];
-        int filled = 0;
-        for (int tt = 0; tt < total; ++tt) {
-            if (lane == 0) {
-                qrows[filled]  = num_registers + seq_q_idx;
-                qcoord[filled] = range_starts[last_ax] + off_last;
-                // walk_carry maintains offsets[] for every axis except the last.
-                qcprev[filled] = (num_spatial_dims >= 2)
-                               ? range_starts[last_ax - 1] + offsets[last_ax - 1] : 0;
-            }
-            ++filled;
-            if (filled == SWA_MMA_TILE) { chunk(filled, true); filled = 0; }
-            SWA_WALK_NEXT_RANK(STATIC_DIMS, seq_q_idx, off_last, range_last,
-                               ranges, strides, offsets, num_spatial_dims);
-        }
-        if (filled > 0) {
-            if (lane == 0)
-                for (int j = filled; j < SWA_MMA_TILE; ++j) {
-                    qrows[j] = -1; qcoord[j] = -1; qcprev[j] = -1;
+        // PARALLEL query listing (same order as the serial walk, last axis
+        // fastest): lane j decodes query c0 + j directly. Same box, same single
+        // neighbour-set definition (compute_neighbor_ranges on the KEY coords, as
+        // the window predicate is symmetric). See forward_kernel_mma_reg.
+        constexpr int SD = STATIC_DIMS;
+        const int range_last = ranges[last_ax];
+        // DIVISION-FREE LISTING (static ranks, as in the forward): lane j keeps the
+        // mixed-radix digits of entry c0 + j and advances them by the 16-entry
+        // chunk's digits with one carry per axis, instead of a div/mod chain per chunk.
+        constexpr int SDX = SD ? SD : 1;
+        int inc_dig[SDX], inc_step[SDX];
+        int inc_next = -1;
+        auto inc_list = [&](int c0) {
+            if (c0 != inc_next) {
+                int g = c0 + lane, h = SWA_MMA_TILE;
+                #pragma unroll
+                for (int d = SDX - 1; d >= 0; --d) {
+                    inc_dig[d] = g % ranges[d]; g /= ranges[d];
+                    inc_step[d] = h % ranges[d]; h /= ranges[d];
                 }
-            chunk(filled, true);
+            } else {
+                int carry = 0;
+                #pragma unroll
+                for (int d = SDX - 1; d >= 0; --d) {
+                    const int v = inc_dig[d] + inc_step[d] + carry;
+                    carry = (v >= ranges[d]) ? 1 : 0;
+                    inc_dig[d] = carry ? v - ranges[d] : v;
+                }
+            }
+            inc_next = c0 + SWA_MMA_TILE;
+        };
+        auto inc_lin = [&]() {
+            int lin = 0;
+            #pragma unroll
+            for (int d = 0; d < SDX; ++d) lin += (range_starts[d] + inc_dig[d]) * strides[d];
+            return lin;
+        };
+        auto list_q = [&](int c0, int n) {
+          if constexpr (SD != 0) {
+            inc_list(c0);    // every lane, so the digits stay in step
+            if (lane < SWA_MMA_TILE) {
+                if (lane < n) {
+                    qrows[lane]  = num_registers + inc_lin();
+                    qcoord[lane] = range_starts[SDX - 1] + inc_dig[SDX - 1];
+                    if constexpr (SDX >= 2) qcprev[lane] = range_starts[SDX - 2] + inc_dig[SDX - 2];
+                    else qcprev[lane] = 0;
+                } else {
+                    qrows[lane] = -1; qcoord[lane] = -1; qcprev[lane] = -1;
+                }
+            }
+          } else {
+            if (lane < SWA_MMA_TILE) {
+                if (lane < n) {
+                    int r_ = c0 + lane;
+                    const int ol = r_ % range_last; r_ /= range_last;
+                    int lin = range_starts[last_ax] + ol;   // strides[last_ax] == 1
+                    int qp = 0;
+                    #pragma unroll
+                    for (int d = (SD ? SD : 8) - 2; d >= 0; --d) {
+                        if (d > walk_dims - 2) continue;     // only for SD == 0
+                        const int o = r_ % ranges[d]; r_ /= ranges[d];
+                        lin += (range_starts[d] + o) * strides[d];
+                        if (d == last_ax - 1) qp = range_starts[d] + o;
+                    }
+                    qrows[lane]  = num_registers + lin;
+                    qcoord[lane] = range_starts[last_ax] + ol;
+                    qcprev[lane] = qp;
+                } else {
+                    qrows[lane] = -1; qcoord[lane] = -1; qcprev[lane] = -1;
+                }
+            }
+          }
+        };
+        // DOUBLE-BUFFERED: chunk c+1's queries are listed, their Q/dO copied with
+        // cp.async and their softmax stats (log2-domain LSE, D) prefetched into
+        // registers while chunk c computes. Stats go to the single qm/qd buffer
+        // just before their chunk runs.
+        float pm = -INFINITY, pd = 0.0f;
+        auto issue_q = [&]() {
+            __syncwarp();    // this chunk's qrows visible to every lane
+            swa_mma_stage_async<scalar_t, mma_t>(q_ptr, Qs, go_ptr, dOs, qrows, row_base,
+                                                 row_stride, HD, LDH, lane);
+            swa_cp_async_commit();
+            if (lane < SWA_MMA_TILE) {
+                const int qi = qrows[lane];
+                if (qi >= 0) {
+                    acc_t l_m, l_l;
+                    swa_l_load2(l_ptr, (size_t)(bh_base + (size_t)qi) * 2, l_m, l_l);
+                    const float m = (float)l_m;
+                    const float l = (float)l_l;
+                    pm = (isfinite(m) && l != 0.0f) ? fmaf(m, LOG2E, __log2f(l)) : -INFINITY;
+                    pd = (float)d_ptr[bh_base + (size_t)qi];
+                } else { pm = -INFINITY; pd = 0.0f; }
+            }
+        };
+        const int nchunks = (total + SWA_MMA_TILE - 1) / SWA_MMA_TILE;
+        if constexpr (SD == 0 || !DKV_PIPE) {
+            // Synchronous chunks for the generic rank (7/8: ranges[]/strides[] live in
+            // local memory, and the pipeline's extra state measured +9% bwd on the
+            // generic walk) and below SWA_DKV_PIPE_MIN_ARCH (see above
+            // swa_mma_bdkv_reg_smem).
+            for (int c = 0; c < nchunks; ++c) {
+                __syncwarp();
+                list_q(c * SWA_MMA_TILE, min(SWA_MMA_TILE, total - c * SWA_MMA_TILE));
+                chunk(min(SWA_MMA_TILE, total - c * SWA_MMA_TILE), true);
+            }
+        } else if (nchunks > 0) {
+            __syncwarp();    // phase 1 done with the base buffers
+            set_qbuf(0);
+            list_q(0, min(SWA_MMA_TILE, total));
+            issue_q();
+            for (int c = 0; c < nchunks; ++c) {
+                const int b = c & 1;
+                const float cm = pm, cd = pd;   // stats of chunk c
+                if (c + 1 < nchunks) {
+                    __syncwarp();    // every lane done with buffer b^1 (chunk c-1)
+                    set_qbuf(b ^ 1);
+                    list_q((c + 1) * SWA_MMA_TILE,
+                           min(SWA_MMA_TILE, total - (c + 1) * SWA_MMA_TILE));
+                    issue_q();
+                    swa_cp_async_wait<1>();
+                } else {
+                    swa_cp_async_wait<0>();
+                }
+                set_qbuf(b);
+                __syncwarp();        // every lane done reading qm/qd of chunk c-1
+                if (lane < SWA_MMA_TILE) { qm[lane] = cm; qd[lane] = cd; }
+                // staged=true: chunk() starts with __syncwarp(), which publishes the
+                // copied Q/dO and the stats to the whole warp.
+                chunk(min(SWA_MMA_TILE, total - c * SWA_MMA_TILE), true, /*staged=*/true);
+            }
+            set_qbuf(0);
         }
     }
 
@@ -2744,24 +2258,16 @@ __global__ void backward_dkv_kernel_mma_reg(
         #pragma unroll
         for (int o = 0; o < OT; ++o) {
             const int d0 = o * 8 + 2 * t;
-            if constexpr (STORE2) {
-                grad_k_dst.store2(krow + d0, acc_dk[o][h * 2 + 0], acc_dk[o][h * 2 + 1]);
-                grad_v_dst.store2(krow + d0, acc_dv[o][h * 2 + 0], acc_dv[o][h * 2 + 1]);
-            } else {
-                // Two scalar stores (STORE2 == false).
-                grad_k_dst.store(krow + d0,     acc_dk[o][h * 2 + 0]);
-                grad_k_dst.store(krow + d0 + 1, acc_dk[o][h * 2 + 1]);
-                grad_v_dst.store(krow + d0,     acc_dv[o][h * 2 + 0]);
-                grad_v_dst.store(krow + d0 + 1, acc_dv[o][h * 2 + 1]);
-            }
+            grad_k_dst.store2(krow + d0, acc_dk[o][h * 2 + 0], acc_dk[o][h * 2 + 1]);
+            grad_v_dst.store2(krow + d0, acc_dv[o][h * 2 + 0], acc_dv[o][h * 2 + 1]);
         }
     }
   }
 }
 
 // ---------------------------------------------------------------------------
-// Forward (WMMA), the fallback for head_dims the register kernel is not
-// instantiated for. One WARP per query tile; blockDim.x == 32 * warps_per_block.
+// Forward (WMMA), the fallback when the register kernel cannot run (fp16 below
+// sm_80, or SWA_DISABLE_MMA_REG=1). One WARP per query tile; blockDim.x == 32 * warps_per_block.
 // Shared memory per warp (see swa_mma_fwd_smem): Qs/Ks/Vs half tiles, Ss scores,
 // Os output accumulator, ms/ls/as softmax state, and the chunk's key indices.
 // The accumulator lives in shared because WMMA's fragment layout is opaque and
