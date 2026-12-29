@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 
 import torch
-from setuptools import setup
+from setuptools import Extension, setup
 try:
     from setuptools.command.bdist_wheel import bdist_wheel
 except ImportError:  # setuptools < 70.1 (pip install --no-build-isolation uses the user's)
@@ -15,7 +15,7 @@ except ImportError:  # setuptools < 70.1 (pip install --no-build-isolation uses 
         from wheel.bdist_wheel import bdist_wheel
     except ImportError:  # no wheel support at all: plain builds still work, no prebuilt fetch
         bdist_wheel = None
-from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
 
 # Full build: Turing, Ampere, Ada and Hopper, plus PTX for the newest arch so
 # future GPUs can JIT-compile from it.
@@ -93,30 +93,44 @@ class PrebuiltOrCompile(bdist_wheel or object):
                 shutil.move(path, os.path.join(self.dist_dir, f"{dist_name}-{version}-{impl}.whl"))
             print("Using the prebuilt wheel.")
         except (urllib.error.URLError, OSError) as e:
+            if CUDA_HOME is None:
+                raise RuntimeError(
+                    f"No prebuilt wheel for this torch/CUDA ({tag}): {e}. Compiling from "
+                    "source needs the CUDA toolkit (nvcc), which was not found - install it "
+                    "and set CUDA_HOME, or use a torch/CUDA combination listed in the "
+                    "README.") from None
             print(f"No prebuilt wheel ({e}); compiling from source - this takes a while "
                   f"(see MAX_JOBS / TORCH_CUDA_ARCH_LIST in the README).")
             super().run()
 
 
+# kernel.cu (dtype dispatch) + one unit per (pass, dtype) instantiation - see
+# csrc/kernel_impl.cuh. With ninja they compile in parallel (MAX_JOBS).
+_SOURCES = (["sliding_window_attention/csrc/binding.cpp"]
+            + sorted(glob.glob("sliding_window_attention/csrc/*.cu")))
+if CUDA_HOME is not None:
+    _ext = CUDAExtension(
+        name="sliding_window_attention._C",
+        sources=_SOURCES,
+        py_limited_api=True,
+        extra_compile_args={
+            "cxx": ["-g", f"-DPy_LIMITED_API={_PY_LIMITED_API}"],
+            "nvcc": ["-O3", "--use_fast_math"]
+            + (["--threads", _NVCC_THREADS] if _NVCC_THREADS else []),
+        },
+    )
+else:
+    # No CUDA toolkit (CPU-only torch, or CUDA torch without nvcc): CUDAExtension would
+    # raise before PrebuiltOrCompile can fetch the prebuilt wheel. A placeholder keeps
+    # the package a binary one; the sdist build (CI) and the prebuilt-wheel path both
+    # work, and compiling fails with a clear message in PrebuiltOrCompile.
+    _ext = Extension(name="sliding_window_attention._C", sources=_SOURCES, py_limited_api=True)
+
 # Metadata and dependencies live in pyproject.toml; this file only declares the CUDA
 # extension (setuptools has no declarative form for it).
 setup(
     packages=["sliding_window_attention"],
-    ext_modules=[
-        CUDAExtension(
-            name="sliding_window_attention._C",
-            # kernel.cu (dtype dispatch) + one unit per (pass, dtype) instantiation -
-            # see csrc/kernel_impl.cuh. With ninja they compile in parallel (MAX_JOBS).
-            sources=["sliding_window_attention/csrc/binding.cpp"]
-            + sorted(glob.glob("sliding_window_attention/csrc/*.cu")),
-            py_limited_api=True,
-            extra_compile_args={
-                "cxx": ["-g", f"-DPy_LIMITED_API={_PY_LIMITED_API}"],
-                "nvcc": ["-O3", "--use_fast_math"]
-                + (["--threads", _NVCC_THREADS] if _NVCC_THREADS else []),
-            },
-        ),
-    ],
+    ext_modules=[_ext],
     cmdclass={"build_ext": BuildExtension,
               **({"bdist_wheel": PrebuiltOrCompile} if bdist_wheel else {})},
     options={"bdist_wheel": {"py_limited_api": "cp310"}},

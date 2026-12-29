@@ -39,7 +39,7 @@ jobs:
       - name: Build wheel (manylinux_2_28 container)
         run: |
           docker run --rm -v "$PWD":/src -w /src quay.io/pypa/manylinux_2_28_x86_64 \
-            ci/build_wheel.sh "${{ matrix.cuda }}" "${{ matrix.torch }}" dist
+            bash ci/build_wheel.sh "${{ matrix.cuda }}" "${{ matrix.torch }}" dist
 
       - uses: actions/upload-artifact@v4
         with:
@@ -57,7 +57,7 @@ jobs:
       - name: Build sdist
         # setup.py imports torch; the CPU build is enough to write the sdist.
         run: |
-          pip install setuptools wheel build
+          pip install setuptools wheel build ninja
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m build --sdist --no-isolation
           tar tzf dist/*.tar.gz | grep -q csrc/kernel_impl.cuh   # MANIFEST.in took the headers
